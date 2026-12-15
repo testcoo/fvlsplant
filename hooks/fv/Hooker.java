@@ -537,6 +537,24 @@ public class Hooker {
         return stored != null && containsThrowable(t, stored, 0) ? stored : null;
     }
 
+    /**
+     * Rhino 1.9.3 的 Context.jsToJava(value, Class) 对原始类型不接受装箱值：
+     * jsToJava(Boolean.TRUE, boolean.class) 会报 “无法将 true 转换为 boolean”。
+     * 统一先转成包装类型再交给 jsToJava，反射调用/返回时由 JVM 自动拆箱。
+     */
+    private static Class<?> box(Class<?> t) {
+        if (t == null || !t.isPrimitive()) return t;
+        if (t == Boolean.TYPE) return Boolean.class;
+        if (t == Integer.TYPE) return Integer.class;
+        if (t == Long.TYPE) return Long.class;
+        if (t == Double.TYPE) return Double.class;
+        if (t == Float.TYPE) return Float.class;
+        if (t == Short.TYPE) return Short.class;
+        if (t == Byte.TYPE) return Byte.class;
+        if (t == Character.TYPE) return Character.class;
+        return t;
+    }
+
     private static Object normalizeReturn(Object raw, Class<?> returnType) {
         if (returnType == Void.TYPE) return null;
         if (raw == null || raw instanceof Undefined || raw == UniqueTag.NOT_FOUND) {
@@ -544,7 +562,8 @@ public class Hooker {
         }
         if (returnType.isPrimitive()) {
             try {
-                return Context.jsToJava(raw, returnType);
+                Object v = Context.jsToJava(raw, box(returnType));
+                return v == null ? defaultValue(returnType) : v;
             } catch (Throwable t) {
                 nlog("返回值类型不匹配: 期望 " + returnType.getName() + "，JS->Java 转换失败: " + t);
                 return defaultValue(returnType);
@@ -730,7 +749,7 @@ public class Hooker {
     private static Object[] convertArgs(Object[] jsArgs, Class<?>[] ptypes) {
         Object[] out = new Object[ptypes.length];
         for (int i = 0; i < ptypes.length; i++) {
-            out[i] = Context.jsToJava(jsArgs[i], ptypes[i]);
+            out[i] = Context.jsToJava(jsArgs[i], box(ptypes[i]));
         }
         return out;
     }
