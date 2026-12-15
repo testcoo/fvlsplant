@@ -1,0 +1,85 @@
+name: build
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      NDK_VERSION: 30.0.16248370
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install NDK
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "SDK=$SDK"
+          SDKMGR="$(ls "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -n1 || true)"
+          if [ -z "$SDKMGR" ]; then
+            echo "未找到 sdkmanager，下载 commandline tools"
+            curl -fsSLo "$RUNNER_TEMP/cmdtools.zip" https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+            unzip -q "$RUNNER_TEMP/cmdtools.zip" -d "$RUNNER_TEMP/ct"
+            mkdir -p "$SDK/cmdline-tools"
+            mv "$RUNNER_TEMP/ct/cmdline-tools" "$SDK/cmdline-tools/latest"
+            SDKMGR="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          yes | "$SDKMGR" --sdk_root="$SDK" --licenses >/dev/null 2>&1 || true
+          if [ ! -d "$SDK/ndk/$NDK_VERSION" ]; then
+            "$SDKMGR" --sdk_root="$SDK" --install "ndk;$NDK_VERSION"
+          fi
+          echo "NDK=$SDK/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          ls "$SDK/ndk/$NDK_VERSION" | head -n 20
+
+      - name: Build
+        run: |
+          set -o pipefail
+          bash ci/build.sh 2>&1 | tee build.log
+
+      - name: Publish debug log (always)
+        if: always()
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          rm -rf dbg && mkdir dbg && cd dbg
+          git init -q -b debug
+          if [ -f "$GITHUB_WORKSPACE/build.log" ]; then cp "$GITHUB_WORKSPACE/build.log" build.log; else echo "no build.log" > build.log; fi
+          {
+            echo "sha=$GITHUB_SHA"
+            echo "run=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "job_status=${{ job.status }}"
+          } > meta.txt
+          git add build.log meta.txt
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -qm "log ${GITHUB_SHA}"
+          git push -q --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" debug:debug
+
+      - name: Publish artifact to out branch
+        if: success()
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          rm -rf pub && mkdir pub && cd pub
+          git init -q -b out
+          cp "$GITHUB_WORKSPACE/dist/liburldb.so" liburldb.so
+          sha256sum liburldb.so > liburldb.so.sha256
+          cp "$GITHUB_WORKSPACE/build.log" build.log
+          git add liburldb.so liburldb.so.sha256 build.log
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -qm "build ${GITHUB_SHA}"
+          git push -q --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" out:out
+
+      - name: Upload artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: liburldb-S0
+          path: dist/liburldb.so

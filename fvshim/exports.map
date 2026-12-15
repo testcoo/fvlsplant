@@ -1,0 +1,7 @@
+{
+  global:
+    JNI_OnLoad;
+    Java_com_fooview_android_keywords_KeywordList_*;
+  local:
+    *;
+};
