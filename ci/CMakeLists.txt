@@ -19,6 +19,9 @@ endif()
 if(NOT DEFINED XZ_EMBEDDED_SRC)
     message(FATAL_ERROR "需要 -DXZ_EMBEDDED_SRC=<xz-embedded 源码根目录>")
 endif()
+if(NOT DEFINED FV_GEN_DIR)
+    message(FATAL_ERROR "需要 -DFV_GEN_DIR=<生成的 fv_dex_gen.h 所在目录>")
+endif()
 
 find_package(cxx REQUIRED CONFIG)
 
@@ -83,6 +86,7 @@ add_library(urldb SHARED
     "${CMAKE_CURRENT_SOURCE_DIR}/../fvshim/fv_lsplant.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../fvshim/fv_tramp.S")
 target_compile_features(urldb PRIVATE cxx_std_23)
+target_include_directories(urldb PRIVATE "${FV_GEN_DIR}")
 target_compile_options(urldb PRIVATE
     -fvisibility=hidden
     -fvisibility-inlines-hidden

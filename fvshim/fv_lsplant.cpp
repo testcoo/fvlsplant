@@ -25,6 +25,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -32,12 +33,12 @@
 #include <unordered_map>
 #include <vector>
 
+#include "fv_dex_gen.h"
 #include "lsplant.hpp"
 #include "shadowhook.h"
 #include "xz.h"
 
 extern "C" void fv_log(const char *fmt, ...);
-extern "C" void fv_dump(const char *name, const void *data, size_t len);
 
 namespace {
 
@@ -247,7 +248,6 @@ private:
             }
             hex[p] = '\0';
             fv_log("S1: xz 解压输出 %zu 字节, 头: %s", elf.size(), hex);
-            fv_dump("fv_mini.bin", elf.data(), elf.size());
         }
         if (elf.size() < sizeof(Elf64_Ehdr)) {
             fv_log("S1: mini ELF 过小 (%zu)", elf.size());
@@ -383,6 +383,293 @@ struct InitArgs {
     JavaVM *vm;
 };
 
+/* ---------------- S2：Java Hook e0.b.d(f0.e, int, int) ---------------- */
+
+jobject g_s2_hooker_obj = nullptr;
+jobject g_s2_backup = nullptr;
+
+void S2LogException(JNIEnv *env, const char *where) {
+    if (!env->ExceptionCheck()) return;
+    jthrowable t = env->ExceptionOccurred();
+    env->ExceptionClear();
+    if (t == nullptr) return;
+    jclass tc = env->FindClass("java/lang/Throwable");
+    jmethodID ts = tc != nullptr ? env->GetMethodID(tc, "toString", "()Ljava/lang/String;") : nullptr;
+    const char *cs = nullptr;
+    jstring js = nullptr;
+    if (ts != nullptr) {
+        js = static_cast<jstring>(env->CallObjectMethod(t, ts));
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            js = nullptr;
+        }
+    }
+    if (js != nullptr) {
+        cs = env->GetStringUTFChars(js, nullptr);
+    }
+    fv_log("S2: JNI 异常 @%s: %s", where, cs != nullptr ? cs : "(无描述)");
+    if (cs != nullptr) env->ReleaseStringUTFChars(js, cs);
+    if (js != nullptr) env->DeleteLocalRef(js);
+    env->DeleteLocalRef(t);
+}
+
+/* fv.Hooker 的 private static native void log(String) 实现 */
+void S2HookerLog(JNIEnv *env, jclass, jstring jmsg) {
+    if (jmsg == nullptr) return;
+    const char *msg = env->GetStringUTFChars(jmsg, nullptr);
+    if (msg != nullptr) {
+        fv_log("S2: %s", msg);
+        env->ReleaseStringUTFChars(jmsg, msg);
+    }
+}
+
+/* 轮询等待 Application 就绪，拿它的 ClassLoader */
+jobject WaitAppClassLoader(JNIEnv *env, int max_ms) {
+    jclass at = env->FindClass("android/app/ActivityThread");
+    if (env->ExceptionCheck() || at == nullptr) {
+        S2LogException(env, "FindClass ActivityThread");
+        return nullptr;
+    }
+    jmethodID curMid = env->GetStaticMethodID(at, "currentActivityThread",
+                                              "()Landroid/app/ActivityThread;");
+    jmethodID appMid = env->GetMethodID(at, "getApplication", "()Landroid/app/Application;");
+    jclass ctx = env->FindClass("android/content/Context");
+    jmethodID clMid = env->GetMethodID(ctx, "getClassLoader", "()Ljava/lang/ClassLoader;");
+    if (env->ExceptionCheck() || curMid == nullptr || appMid == nullptr || clMid == nullptr) {
+        S2LogException(env, "ActivityThread 方法查找");
+        return nullptr;
+    }
+    for (int waited = 0; waited <= max_ms; waited += 200) {
+        jobject cl = nullptr;
+        jobject atObj = env->CallStaticObjectMethod(at, curMid);
+        if (env->ExceptionCheck()) {
+            S2LogException(env, "currentActivityThread");
+            atObj = nullptr;
+        }
+        if (atObj != nullptr) {
+            jobject app = env->CallObjectMethod(atObj, appMid);
+            if (env->ExceptionCheck()) {
+                S2LogException(env, "getApplication");
+                app = nullptr;
+            }
+            if (app != nullptr) {
+                cl = env->CallObjectMethod(app, clMid);
+                if (env->ExceptionCheck()) {
+                    S2LogException(env, "getClassLoader");
+                    cl = nullptr;
+                }
+                env->DeleteLocalRef(app);
+            }
+            env->DeleteLocalRef(atObj);
+        }
+        if (cl != nullptr) {
+            fv_log("S2: 拿到 app ClassLoader（等待 %d ms）", waited);
+            return cl;
+        }
+        usleep(200 * 1000);
+    }
+    return nullptr;
+}
+
+jclass LoadNamedClass(JNIEnv *env, jobject loader, jmethodID loadClassMid, const char *name) {
+    jstring jn = env->NewStringUTF(name);
+    if (jn == nullptr) return nullptr;
+    jobject c = env->CallObjectMethod(loader, loadClassMid, jn);
+    env->DeleteLocalRef(jn);
+    if (env->ExceptionCheck()) {
+        S2LogException(env, name);
+        return nullptr;
+    }
+    if (c == nullptr) {
+        fv_log("S2: loadClass(\"%s\") 返回 null", name);
+        return nullptr;
+    }
+    fv_log("S2: 已加载类 %s -> %p", name, c);
+    return static_cast<jclass>(c);
+}
+
+void DumpDeclaredMethods(JNIEnv *env, jclass cls, const char *clsName) {
+    jclass classCls = env->FindClass("java/lang/Class");
+    jclass objCls = env->FindClass("java/lang/Object");
+    jmethodID gdmArr = env->GetMethodID(classCls, "getDeclaredMethods",
+                                        "()[Ljava/lang/reflect/Method;");
+    jmethodID toStr = env->GetMethodID(objCls, "toString", "()Ljava/lang/String;");
+    if (env->ExceptionCheck() || gdmArr == nullptr || toStr == nullptr) {
+        S2LogException(env, "DumpDeclaredMethods 准备");
+        return;
+    }
+    jobjectArray arr = static_cast<jobjectArray>(env->CallObjectMethod(cls, gdmArr));
+    if (env->ExceptionCheck() || arr == nullptr) {
+        S2LogException(env, "getDeclaredMethods");
+        return;
+    }
+    jsize n = env->GetArrayLength(arr);
+    fv_log("S2: %s 声明方法共 %d 个（最多列 64 个）", clsName, static_cast<int>(n));
+    for (jsize i = 0; i < n && i < 64; ++i) {
+        jobject m = env->GetObjectArrayElement(arr, i);
+        if (m == nullptr) continue;
+        jstring s = static_cast<jstring>(env->CallObjectMethod(m, toStr));
+        if (!env->ExceptionCheck() && s != nullptr) {
+            const char *cs = env->GetStringUTFChars(s, nullptr);
+            if (cs != nullptr) {
+                fv_log("S2:   %s", cs);
+                env->ReleaseStringUTFChars(s, cs);
+            }
+        } else {
+            S2LogException(env, "method.toString");
+        }
+        if (s != nullptr) env->DeleteLocalRef(s);
+        env->DeleteLocalRef(m);
+    }
+}
+
+bool InstallFixHook(JNIEnv *env) {
+    jobject loader = WaitAppClassLoader(env, 90000);
+    if (loader == nullptr) {
+        fv_log("S2: 等待 app ClassLoader 超时，放弃 hook");
+        return false;
+    }
+
+    jclass classCls = env->FindClass("java/lang/Class");
+    jclass methodCls = env->FindClass("java/lang/reflect/Method");
+    jclass clCls = env->FindClass("java/lang/ClassLoader");
+    if (env->ExceptionCheck() || classCls == nullptr || methodCls == nullptr || clCls == nullptr) {
+        S2LogException(env, "FindClass 基础类");
+        return false;
+    }
+    jmethodID loadClassMid = env->GetMethodID(clCls, "loadClass",
+                                              "(Ljava/lang/String;)Ljava/lang/Class;");
+    jmethodID gdmMid = env->GetMethodID(classCls, "getDeclaredMethod",
+                                        "(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;");
+    jmethodID setAccMid = env->GetMethodID(methodCls, "setAccessible", "(Z)V");
+    if (env->ExceptionCheck() || loadClassMid == nullptr || gdmMid == nullptr ||
+        setAccMid == nullptr) {
+        S2LogException(env, "GetMethodID Class/Method");
+        return false;
+    }
+
+    jclass e0b = LoadNamedClass(env, loader, loadClassMid, "e0.b");
+    jclass f0e = LoadNamedClass(env, loader, loadClassMid, "f0.e");
+    jclass f0c = LoadNamedClass(env, loader, loadClassMid, "f0.c");
+    if (e0b == nullptr || f0e == nullptr || f0c == nullptr) {
+        fv_log("S2: 目标类加载失败，无法 hook");
+        return false;
+    }
+
+    jclass intCls = env->FindClass("java/lang/Integer");
+    jfieldID typeFid = env->GetStaticFieldID(intCls, "TYPE", "Ljava/lang/Class;");
+    jobject intType = typeFid != nullptr ? env->GetStaticObjectField(intCls, typeFid) : nullptr;
+    if (env->ExceptionCheck() || intType == nullptr) {
+        S2LogException(env, "Integer.TYPE");
+        return false;
+    }
+
+    jobjectArray ptypes = env->NewObjectArray(3, classCls, nullptr);
+    env->SetObjectArrayElement(ptypes, 0, f0e);
+    env->SetObjectArrayElement(ptypes, 1, intType);
+    env->SetObjectArrayElement(ptypes, 2, intType);
+
+    jstring dName = env->NewStringUTF("d");
+    jobject target = env->CallObjectMethod(e0b, gdmMid, dName, ptypes);
+    env->DeleteLocalRef(dName);
+    if (env->ExceptionCheck() || target == nullptr) {
+        S2LogException(env, "getDeclaredMethod e0.b.d(f0.e,int,int)");
+        DumpDeclaredMethods(env, e0b, "e0.b");
+        return false;
+    }
+    fv_log("S2: 找到目标方法 e0.b.d(f0.e,int,int) -> %p", target);
+
+    env->CallVoidMethod(target, setAccMid, JNI_TRUE);
+    if (env->ExceptionCheck()) {
+        S2LogException(env, "target.setAccessible");
+        return false;
+    }
+
+    // 内嵌 dex -> InMemoryDexClassLoader（parent 用 app ClassLoader）
+    jclass inmemCls = env->FindClass("dalvik/system/InMemoryDexClassLoader");
+    if (env->ExceptionCheck() || inmemCls == nullptr) {
+        S2LogException(env, "FindClass InMemoryDexClassLoader");
+        return false;
+    }
+    jmethodID inmemCtor = env->GetMethodID(inmemCls, "<init>",
+                                           "(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V");
+    if (env->ExceptionCheck() || inmemCtor == nullptr) {
+        S2LogException(env, "InMemoryDexClassLoader.<init>");
+        return false;
+    }
+
+    void *dexCopy = std::malloc(kFvDexSize);
+    if (dexCopy == nullptr) {
+        fv_log("S2: malloc dex 失败");
+        return false;
+    }
+    std::memcpy(dexCopy, kFvDex, kFvDexSize);
+    jobject bb = env->NewDirectByteBuffer(dexCopy, static_cast<jlong>(kFvDexSize));
+    if (env->ExceptionCheck() || bb == nullptr) {
+        S2LogException(env, "NewDirectByteBuffer");
+        return false;
+    }
+    jobject dexLoader = env->NewObject(inmemCls, inmemCtor, bb, loader);
+    if (env->ExceptionCheck() || dexLoader == nullptr) {
+        S2LogException(env, "new InMemoryDexClassLoader");
+        return false;
+    }
+    fv_log("S2: 内嵌 dex（%zu 字节）载入器就绪 -> %p", kFvDexSize, dexLoader);
+
+    jclass hookerCls = LoadNamedClass(env, dexLoader, loadClassMid, "fv.Hooker");
+    if (hookerCls == nullptr) return false;
+
+    JNINativeMethod nm{};
+    nm.name = const_cast<char *>("log");
+    nm.signature = const_cast<char *>("(Ljava/lang/String;)V");
+    nm.fnPtr = reinterpret_cast<void *>(&S2HookerLog);
+    if (env->RegisterNatives(hookerCls, &nm, 1) != 0) {
+        S2LogException(env, "RegisterNatives fv.Hooker.log");
+        return false;
+    }
+
+    jmethodID hCtor = env->GetMethodID(hookerCls, "<init>", "(Ljava/lang/Class;)V");
+    jmethodID cbMid =
+        env->GetMethodID(hookerCls, "callback", "([Ljava/lang/Object;)Ljava/lang/Object;");
+    jmethodID setBackupMid =
+        env->GetMethodID(hookerCls, "setBackup", "(Ljava/lang/reflect/Method;)V");
+    if (env->ExceptionCheck() || hCtor == nullptr || cbMid == nullptr || setBackupMid == nullptr) {
+        S2LogException(env, "fv.Hooker 方法查找");
+        return false;
+    }
+
+    jobject hookerObj = env->NewObject(hookerCls, hCtor, f0c);
+    if (env->ExceptionCheck() || hookerObj == nullptr) {
+        S2LogException(env, "new fv.Hooker");
+        return false;
+    }
+    jobject cbMethod = env->ToReflectedMethod(hookerCls, cbMid, JNI_FALSE);
+    if (env->ExceptionCheck() || cbMethod == nullptr) {
+        S2LogException(env, "ToReflectedMethod callback");
+        return false;
+    }
+
+    fv_log("S2: 调用 lsplant::Hook(e0.b.d, hooker, callback) ...");
+    jobject backup = lsplant::Hook(env, target, hookerObj, cbMethod);
+    if (env->ExceptionCheck()) S2LogException(env, "lsplant::Hook");
+    if (backup == nullptr) {
+        fv_log("S2: lsplant::Hook 失败（返回 null）");
+        return false;
+    }
+
+    env->CallVoidMethod(hookerObj, setBackupMid, backup);
+    if (env->ExceptionCheck()) {
+        S2LogException(env, "hooker.setBackup");
+        return false;
+    }
+
+    g_s2_hooker_obj = env->NewGlobalRef(hookerObj);
+    g_s2_backup = env->NewGlobalRef(backup);
+    fv_log("S2: hook 安装成功！e0.b.d backup=%p", backup);
+    return true;
+}
+
+
 void *InitThread(void *arg) {
     auto *args = static_cast<InitArgs *>(arg);
     JavaVM *vm = args->vm;
@@ -468,7 +755,13 @@ void *InitThread(void *arg) {
     fv_log("S1: hook 成功=%d 失败=%d | unhook 成功=%d 失败=%d",
            g_hook_ok.load(), g_hook_fail.load(), g_unhook_ok.load(), g_unhook_fail.load());
     art->LogStats();
-    fv_log("S1: %s", ok ? "就绪（本版不执行 Hook）" : "初始化失败（见上方日志）");
+    bool hooked = false;
+    if (ok) {
+        hooked = InstallFixHook(env);
+    }
+    fv_log("S2: 最终结果 -> %s",
+           !ok ? "lsplant::Init 失败"
+               : (hooked ? "e0.b.d hook 已安装" : "Init 成功但 hook 未装上（见上方 S2 日志）"));
 
     vm->DetachCurrentThread();
     return nullptr;

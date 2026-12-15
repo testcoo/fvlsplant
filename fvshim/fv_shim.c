@@ -26,7 +26,7 @@
 
 #define FV_TAG "fvso"
 #define FV_STAGE "S1"
-#define FV_BUILD "S1.6"
+#define FV_BUILD "S2.0"
 
 /* 与 fv_tramp.S 中的 adrp/add 目标同名；隐藏可见性，不进动态符号表 */
 __attribute__((visibility("hidden"))) void *fv_orig[FV_SYM_COUNT];
@@ -68,23 +68,6 @@ void fv_log(const char *fmt, ...) {
         (void)w;
         close(fd);
     }
-}
-
-/* 调试用：把数据写到同目录下的 name 文件（如 fv_mini.bin）；默认隐藏可见性 */
-void fv_dump(const char *name, const void *data, size_t len) {
-    if (!g_log_ready || name == NULL || data == NULL) return;
-    char path[700];
-    snprintf(path, sizeof(path), "%s/%s", g_dir, name);
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (fd < 0) return;
-    const char *p = (const char *)data;
-    while (len > 0) {
-        ssize_t w = write(fd, p, len);
-        if (w <= 0) break;
-        p += w;
-        len -= (size_t)w;
-    }
-    close(fd);
 }
 
 /* 用 dladdr 自身路径推出 liburldb.so 所在目录，避免写死 /data/user/0 */
