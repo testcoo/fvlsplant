@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# B 实验版（Rhino）：编译 liburldb.so + libshadowhook_nothing.so（arm64-v8a, Android 8+）
+# L2 通用版（Rhino 1.7.15.1 + ES6）：编译 liburldb.so + libshadowhook_nothing.so（arm64-v8a, Android 8+）
 #   25 个 JNI 跳板转发 + LSPlant master(静态) + ShadowHook main(静态)；
 #   不再内嵌 dex，运行时只读外置 files/fv_hooker.dex（Rhino 1.7.15.1 + fv.Hooker）
 #   与外置脚本 files/fv_hook.js（均启动时读取一次；缺失则跳过全部 hook 初始化）。
+#   脚本在 onLoad(api) 里用 api.hook(类, 方法, 描述符, handler) 声明要 hook 的目标。
 #   ShadowHook 初始化需要同目录的 libshadowhook_nothing.so（soinfo 布局扫描）。
 #
 # 需要环境变量：

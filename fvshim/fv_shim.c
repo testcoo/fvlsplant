@@ -26,7 +26,7 @@
 
 #define FV_TAG "fvso"
 #define FV_STAGE "S1"
-#define FV_BUILD "B1"
+#define FV_BUILD "B2"
 
 /* 与 fv_tramp.S 中的 adrp/add 目标同名；隐藏可见性，不进动态符号表 */
 __attribute__((visibility("hidden"))) void *fv_orig[FV_SYM_COUNT];
@@ -96,7 +96,7 @@ typedef jint (*fv_jni_onload_fn)(JavaVM *, void *);
 /* fv_lsplant.cpp 用：so 所在目录（外置 dex 同目录） */
 const char *fv_get_dir(void) { return g_dir; }
 
-/* fv_lsplant.cpp：后台线程初始化 LSPlant + 载入外置 dex + Hook */
+/* fv_lsplant.cpp：后台线程初始化 LSPlant + 载入外置 dex + 执行脚本 onLoad 安装 hook */
 extern void fv_lsplant_start(JavaVM *vm);
 
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
@@ -165,7 +165,7 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
 
     fv_log("S0 转发就绪: 25 个跳板已指向原库");
 
-    /* B 实验版（Rhino）：只认外置 dex（files/fv_hooker.dex）。没有就什么都不做，不轮询。 */
+    /* L2 通用版（Rhino 1.7.15.1 + ES6）：只认外置 dex（files/fv_hooker.dex）。没有就什么都不做，不轮询。 */
     char dex_path[600];
     snprintf(dex_path, sizeof(dex_path), "%s/fv_hooker.dex", g_dir);
     struct stat dexst;
