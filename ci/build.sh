@@ -1,53 +1,113 @@
 #!/usr/bin/env bash
-# 编译 S0 版 liburldb.so（arm64-v8a, Android 8+）
-# 需要环境变量 NDK 指向 NDK 根目录（如 /usr/local/lib/android/sdk/ndk/30.0.16248370）
+# 编译 S1 版 liburldb.so（arm64-v8a, Android 8+）
+#   S0 25 个 JNI 跳板转发 + LSPlant master(静态) + ShadowHook 2.0.1(静态)，
+#   后台只做 lsplant::Init，不执行任何 Hook。
+#
+# 需要环境变量：
+#   NDK          NDK 根目录（如 /usr/local/lib/android/sdk/ndk/30.0.16248370）
+#   cmake/ninja  在 PATH 中（CMake >= 3.28，推荐 4.0.3）
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="$ROOT/dist"
-mkdir -p "$OUT"
+WORK="$ROOT/build/s1"
+BUILD_DIR="$WORK/build"
+mkdir -p "$OUT" "$WORK"
 
 : "${NDK:?需要设置 NDK 环境变量}"
+command -v cmake >/dev/null || { echo "FATAL: 找不到 cmake"; exit 2; }
+command -v ninja >/dev/null || { echo "FATAL: 找不到 ninja"; exit 2; }
+command -v git >/dev/null || { echo "FATAL: 找不到 git"; exit 2; }
+command -v curl >/dev/null || { echo "FATAL: 找不到 curl"; exit 2; }
 
 TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
-[ -x "$TC/aarch64-linux-android26-clang" ] || { echo "找不到 NDK clang: $TC"; exit 2; }
+[ -x "$TC/llvm-strip" ] || { echo "FATAL: 找不到 NDK 工具链: $TC"; exit 2; }
 
-CC="$TC/aarch64-linux-android26-clang"
-STRIP="$TC/llvm-strip"
-NM="$TC/llvm-nm"
-READELF="$TC/llvm-readelf"
+echo "== 工具版本 =="
+cmake --version | head -n 1
+ninja --version
+"$TC/clang++" --version | head -n 1
+python3 --version
 
-echo "== 编译器 =="
-"$CC" --version | head -n 1
+LSPLANT_SHA="afa900775f9d3a39970b0d6b7c7d4202ded61042"
+SHADOWHOOK_TAG="v2.0.1"
+LIBCXX_VERSION="30.0.16248370"
+LIBCXX_URL="https://repo1.maven.org/maven2/org/lsposed/libcxx/libcxx/${LIBCXX_VERSION}/libcxx-${LIBCXX_VERSION}.aar"
 
-echo "== 编译 =="
-"$CC" -shared -fPIC -O2 -Wall -Wextra \
-    -fvisibility=hidden -fno-asynchronous-unwind-tables -fno-unwind-tables \
-    -Wl,--gc-sections \
-    -Wl,-z,max-page-size=16384 -Wl,-z,relro -Wl,-z,now \
-    -Wl,--version-script="$ROOT/fvshim/exports.map" \
-    -o "$OUT/liburldb.so" \
-    "$ROOT/fvshim/fv_shim.c" "$ROOT/fvshim/fv_tramp.S" \
-    -llog -ldl
+echo "== 1. 获取 LSPlant 源码 ($LSPLANT_SHA) =="
+rm -rf "$WORK/LSPlant"
+git clone -q https://github.com/LSPosed/LSPlant.git "$WORK/LSPlant"
+git -C "$WORK/LSPlant" checkout -q "$LSPLANT_SHA"
+git -C "$WORK/LSPlant" submodule update --init --recursive -q
+echo "  LSPlant:     $(git -C "$WORK/LSPlant" rev-parse --short HEAD)"
+echo "  DexBuilder:  $(git -C "$WORK/LSPlant/lsplant/src/main/jni/external/dex_builder" rev-parse --short HEAD)"
+ls "$WORK/LSPlant/lsplant/src/main/jni/external/dex_builder/external/parallel_hashmap" | head -n 3
 
-"$STRIP" --strip-unneeded "$OUT/liburldb.so"
+echo "== 2. 获取 ShadowHook 源码 ($SHADOWHOOK_TAG) =="
+rm -rf "$WORK/android-inline-hook"
+git clone -q --depth 1 --branch "$SHADOWHOOK_TAG" https://github.com/bytedance/android-inline-hook.git "$WORK/android-inline-hook"
+echo "  ShadowHook:  $(git -C "$WORK/android-inline-hook" rev-parse --short HEAD)"
 
-echo "== 产物 =="
+echo "== 3. 准备 libcxx prefab ($LIBCXX_VERSION) =="
+rm -rf "$WORK/libcxx-root" "$WORK/prefab-cmake"
+mkdir -p "$WORK/libcxx-root" "$WORK/prefab-cmake"
+if [ ! -f "$WORK/libcxx-${LIBCXX_VERSION}.aar" ]; then
+    curl -fsSL "$LIBCXX_URL" -o "$WORK/libcxx-${LIBCXX_VERSION}.aar"
+fi
+unzip -q "$WORK/libcxx-${LIBCXX_VERSION}.aar" "prefab/*" -d "$WORK/libcxx-root"
+CXX_PREFAB_DIR="$WORK/libcxx-root/prefab"
+ls "$CXX_PREFAB_DIR/modules/cxx/libs/android.arm64-v8a/"
+
+cat > "$WORK/prefab-cmake/cxxConfig.cmake" <<'EOF'
+if(NOT TARGET cxx::cxx)
+    add_library(cxx::cxx STATIC IMPORTED GLOBAL)
+    set_target_properties(cxx::cxx PROPERTIES
+        IMPORTED_LOCATION "${CXX_PREFAB_DIR}/modules/cxx/libs/android.${ANDROID_ABI}/libcxx.a"
+        INTERFACE_INCLUDE_DIRECTORIES "${CXX_PREFAB_DIR}/modules/cxx/include")
+    include("${CXX_PREFAB_DIR}/modules/cxx/include/prefab/cmake-config.cmake")
+endif()
+EOF
+
+echo "== 4. CMake 配置 =="
+rm -rf "$BUILD_DIR"
+cmake -S "$ROOT/ci" -B "$BUILD_DIR" -G Ninja \
+    -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+    -DANDROID_ABI=arm64-v8a \
+    -DANDROID_PLATFORM=android-26 \
+    -DANDROID_STL=none \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+    -DCMAKE_CXX_SCAN_FOR_MODULES=ON \
+    -DCXX_PREFAB_DIR="$CXX_PREFAB_DIR" \
+    -DLS_PLANT_SRC="$WORK/LSPlant" \
+    -DSHADOWHOOK_SRC="$WORK/android-inline-hook" \
+    -Dcxx_DIR="$WORK/prefab-cmake"
+
+echo "== 5. 编译 urldb =="
+cmake --build "$BUILD_DIR" --target urldb -j"$(nproc)"
+
+SO="$BUILD_DIR/liburldb.so"
+[ -f "$SO" ] || { echo "FATAL: 未生成 $SO"; find "$BUILD_DIR" -name '*.so' | head; exit 3; }
+cp -f "$SO" "$OUT/liburldb.so"
+"$TC/llvm-strip" --strip-unneeded "$OUT/liburldb.so"
+
+echo "== 6. 产物 =="
 ls -l "$OUT/liburldb.so"
 sha256sum "$OUT/liburldb.so"
 
 echo "== 动态段 =="
-"$READELF" -d "$OUT/liburldb.so" | grep -E 'NEEDED|SONAME|FLAGS' || true
+"$TC/llvm-readelf" -d "$OUT/liburldb.so" | grep -E 'NEEDED|SONAME|FLAGS' || true
 
-echo "== JNI 导出统计 =="
-N_JAVA=$("$NM" -D --defined-only "$OUT/liburldb.so" | grep -c ' T Java_com_fooview_android_keywords_KeywordList_' || true)
-echo "Java_* 导出: $N_JAVA (期望 25)"
-[ "$N_JAVA" = "25" ] || { echo "FATAL: JNI 导出数不是 25"; "$NM" -D --defined-only "$OUT/liburldb.so"; exit 3; }
+echo "== 动态导出统计 =="
+EXPORTS="$("$TC/llvm-nm" -D --defined-only "$OUT/liburldb.so")"
+echo "$EXPORTS" | sort
+N_JAVA="$(echo "$EXPORTS" | grep -c ' [TW] Java_com_fooview_android_keywords_KeywordList_' || true)"
+N_ONLOAD="$(echo "$EXPORTS" | grep -c ' [TW] JNI_OnLoad$' || true)"
+echo "Java_* 导出: $N_JAVA (期望 25) | JNI_OnLoad: $N_ONLOAD (期望 1)"
+[ "$N_JAVA" = "25" ] || { echo "FATAL: JNI 导出数不是 25"; exit 3; }
+[ "$N_ONLOAD" = "1" ] || { echo "FATAL: JNI_OnLoad 未导出"; exit 3; }
 
-echo "== 全部动态导出 =="
-"$NM" -D --defined-only "$OUT/liburldb.so" | sort
-
-echo "== 跳板反汇编抽查（前 2 个函数）=="
+echo "== 跳板反汇编抽查 =="
 "$TC/llvm-objdump" -d --no-show-raw-insn "$OUT/liburldb.so" | grep -A4 -E '<Java_com_fooview_android_keywords_KeywordList_(attachUrlId|getLibVersion)>:' || true
 
 echo "== 文件类型 =="

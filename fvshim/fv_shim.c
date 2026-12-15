@@ -25,8 +25,8 @@
 #include "fv_symtab.h"
 
 #define FV_TAG "fvso"
-#define FV_STAGE "S0"
-#define FV_BUILD "S0.1"
+#define FV_STAGE "S1"
+#define FV_BUILD "S1.1"
 
 /* 与 fv_tramp.S 中的 adrp/add 目标同名；隐藏可见性，不进动态符号表 */
 __attribute__((visibility("hidden"))) void *fv_orig[FV_SYM_COUNT];
@@ -36,7 +36,8 @@ static char g_log_path[600];
 static int g_log_ready;
 static int g_in_load;
 
-static void fv_log(const char *fmt, ...) {
+/* 非 static：供 fv_lsplant.cpp（C++）调用；默认隐藏可见性，不进导出表 */
+void fv_log(const char *fmt, ...) {
     char msg[768];
     va_list ap;
     va_start(ap, fmt);
@@ -91,6 +92,9 @@ static void fv_resolve_dir(void) {
 }
 
 typedef jint (*fv_jni_onload_fn)(JavaVM *, void *);
+
+/* fv_lsplant.cpp：S1 后台线程初始化 LSPlant（不 hook） */
+extern void fv_lsplant_start(JavaVM *vm);
 
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
     if (g_in_load) {
@@ -156,7 +160,8 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
         return JNI_ERR;
     }
 
-    fv_log("S0 就绪: 25 个跳板已指向原库（本版不做任何 hook）");
+    fv_log("S0 转发就绪: 25 个跳板已指向原库");
+    fv_lsplant_start(vm);
     g_in_load = 0;
     return JNI_VERSION_1_6;
 }
