@@ -1,4 +1,5 @@
-// fv_lsplant.cpp —— S1：静态链接 LSPlant(master) + ShadowHook，仅验证 Init，不做任何 Hook。
+// fv_lsplant.cpp —— A 实验版：外置 dex（files/fv_hooker.dex，不内嵌、不兜底）。
+// so 启动时只读一次外置 dex；缺失/非法则不做任何 hook（由 fv_shim.c 先判断存在性）。
 //
 // 流程（后台线程）：
 //   1. shadowhook_init(UNIQUE)   需要同目录 libshadowhook_nothing.so 做 soinfo 校准
@@ -33,12 +34,12 @@
 #include <unordered_map>
 #include <vector>
 
-#include "fv_dex_gen.h"
 #include "lsplant.hpp"
 #include "shadowhook.h"
 #include "xz.h"
 
 extern "C" void fv_log(const char *fmt, ...);
+extern "C" const char *fv_get_dir(void);
 
 namespace {
 
@@ -423,52 +424,127 @@ void S2HookerLog(JNIEnv *env, jclass, jstring jmsg) {
     }
 }
 
-/* 轮询等待 Application 就绪，拿它的 ClassLoader */
-jobject WaitAppClassLoader(JNIEnv *env, int max_ms) {
+/* JNI_OnLoad 所在线程的 context ClassLoader（兜底用，不做轮询） */
+jobject g_ctx_loader = nullptr;
+
+/* 单次尝试拿 app ClassLoader：ActivityThread.currentApplication()，失败退回捕获的 context loader */
+jobject GetAppClassLoaderOnce(JNIEnv *env) {
     jclass at = env->FindClass("android/app/ActivityThread");
-    if (env->ExceptionCheck() || at == nullptr) {
-        S2LogException(env, "FindClass ActivityThread");
-        return nullptr;
-    }
-    jmethodID curMid = env->GetStaticMethodID(at, "currentActivityThread",
-                                              "()Landroid/app/ActivityThread;");
-    jmethodID appMid = env->GetMethodID(at, "getApplication", "()Landroid/app/Application;");
-    jclass ctx = env->FindClass("android/content/Context");
-    jmethodID clMid = env->GetMethodID(ctx, "getClassLoader", "()Ljava/lang/ClassLoader;");
-    if (env->ExceptionCheck() || curMid == nullptr || appMid == nullptr || clMid == nullptr) {
-        S2LogException(env, "ActivityThread 方法查找");
-        return nullptr;
-    }
-    for (int waited = 0; waited <= max_ms; waited += 200) {
-        jobject cl = nullptr;
-        jobject atObj = env->CallStaticObjectMethod(at, curMid);
-        if (env->ExceptionCheck()) {
-            S2LogException(env, "currentActivityThread");
-            atObj = nullptr;
-        }
-        if (atObj != nullptr) {
-            jobject app = env->CallObjectMethod(atObj, appMid);
+    if (!env->ExceptionCheck() && at != nullptr) {
+        jmethodID curMid = env->GetStaticMethodID(at, "currentActivityThread",
+                                                  "()Landroid/app/ActivityThread;");
+        jmethodID appMid = env->GetMethodID(at, "getApplication", "()Landroid/app/Application;");
+        jclass ctx = env->FindClass("android/content/Context");
+        jmethodID clMid = ctx != nullptr ? env->GetMethodID(ctx, "getClassLoader", "()Ljava/lang/ClassLoader;") : nullptr;
+        if (!env->ExceptionCheck() && curMid != nullptr && appMid != nullptr && clMid != nullptr) {
+            jobject atObj = env->CallStaticObjectMethod(at, curMid);
             if (env->ExceptionCheck()) {
-                S2LogException(env, "getApplication");
+                env->ExceptionClear();
+                atObj = nullptr;
+            }
+            jobject app = atObj != nullptr ? env->CallObjectMethod(atObj, appMid) : nullptr;
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
                 app = nullptr;
             }
-            if (app != nullptr) {
-                cl = env->CallObjectMethod(app, clMid);
-                if (env->ExceptionCheck()) {
-                    S2LogException(env, "getClassLoader");
-                    cl = nullptr;
-                }
-                env->DeleteLocalRef(app);
+            jobject cl = app != nullptr ? env->CallObjectMethod(app, clMid) : nullptr;
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                cl = nullptr;
             }
-            env->DeleteLocalRef(atObj);
+            if (app != nullptr) env->DeleteLocalRef(app);
+            if (atObj != nullptr) env->DeleteLocalRef(atObj);
+            if (cl != nullptr) {
+                fv_log("S2: 从 ActivityThread 拿到 app ClassLoader");
+                return cl;
+            }
+        } else {
+            if (env->ExceptionCheck()) env->ExceptionClear();
         }
-        if (cl != nullptr) {
-            fv_log("S2: 拿到 app ClassLoader（等待 %d ms）", waited);
-            return cl;
-        }
-        usleep(200 * 1000);
+    } else {
+        if (env->ExceptionCheck()) env->ExceptionClear();
     }
+
+    if (g_ctx_loader != nullptr) {
+        fv_log("S2: ActivityThread 未就绪，退回 JNI_OnLoad 线程的 context ClassLoader");
+        return env->NewLocalRef(g_ctx_loader);
+    }
+    fv_log("S2: 单次尝试未拿到 app ClassLoader（不轮询，放弃 hook）");
     return nullptr;
+}
+
+/* 读外置 dex（只读一次）：校验 de/x 头并返回 malloc 的缓冲（失败返回 nullptr） */
+void *ReadExternalDex(size_t *out_size) {
+    char path[700];
+    snprintf(path, sizeof(path), "%s/fv_hooker.dex", fv_get_dir());
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        fv_log("S2: 打开外置 dex 失败: %s | errno=%d (%s)", path, errno, strerror(errno));
+        return nullptr;
+    }
+    struct stat st {};
+    if (fstat(fd, &st) != 0 || st.st_size < 112) {
+        fv_log("S2: 外置 dex 文件过小或 stat 失败: %s | size=%ld", path, (long)st.st_size);
+        close(fd);
+        return nullptr;
+    }
+    size_t size = static_cast<size_t>(st.st_size);
+    if (size > (16u << 20)) {
+        fv_log("S2: 外置 dex 过大（%zu 字节 > 16MB），放弃", size);
+        close(fd);
+        return nullptr;
+    }
+    void *buf = std::malloc(size);
+    if (buf == nullptr) {
+        fv_log("S2: malloc %zu 字节失败", size);
+        close(fd);
+        return nullptr;
+    }
+    size_t got = 0;
+    while (got < size) {
+        ssize_t r = read(fd, static_cast<uint8_t *>(buf) + got, size - got);
+        if (r > 0) {
+            got += static_cast<size_t>(r);
+        } else if (r < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    close(fd);
+    if (got != size) {
+        fv_log("S2: 读外置 dex 不完整（%zu/%zu）", got, size);
+        std::free(buf);
+        return nullptr;
+    }
+
+    const auto *h = static_cast<const uint8_t *>(buf);
+    uint32_t file_size = uint32_t(h[32]) | (uint32_t(h[33]) << 8) | (uint32_t(h[34]) << 16) |
+                         (uint32_t(h[35]) << 24);
+    uint32_t header_size = uint32_t(h[36]) | (uint32_t(h[37]) << 8) | (uint32_t(h[38]) << 16) |
+                           (uint32_t(h[39]) << 24);
+    uint32_t endian_tag = uint32_t(h[40]) | (uint32_t(h[41]) << 8) | (uint32_t(h[42]) << 16) |
+                          (uint32_t(h[43]) << 24);
+    if (std::memcmp(h, "dex\n", 4) != 0) {
+        fv_log("S2: 外置 dex 魔数非法（非 dex 文件）");
+        std::free(buf);
+        return nullptr;
+    }
+    if (file_size != size || header_size < 0x70 || header_size > size) {
+        fv_log("S2: 外置 dex 头字段不一致（file_size=%u, header_size=%u, actual=%zu）", file_size,
+               header_size, size);
+        std::free(buf);
+        return nullptr;
+    }
+    if (endian_tag != 0x12345678u) {
+        fv_log("S2: 外置 dex endian_tag 非法: 0x%x", endian_tag);
+        std::free(buf);
+        return nullptr;
+    }
+    fv_log("S2: 外置 dex: %s | %zu 字节 | dex 版本 %c%c%c 校验通过", path, size,
+           (char)h[4], (char)h[5], (char)h[6]);
+    *out_size = size;
+    return buf;
 }
 
 jclass LoadNamedClass(JNIEnv *env, jobject loader, jmethodID loadClassMid, const char *name) {
@@ -524,11 +600,8 @@ void DumpDeclaredMethods(JNIEnv *env, jclass cls, const char *clsName) {
 }
 
 bool InstallFixHook(JNIEnv *env) {
-    jobject loader = WaitAppClassLoader(env, 90000);
-    if (loader == nullptr) {
-        fv_log("S2: 等待 app ClassLoader 超时，放弃 hook");
-        return false;
-    }
+    jobject loader = GetAppClassLoaderOnce(env);
+    if (loader == nullptr) return false;
 
     jclass classCls = env->FindClass("java/lang/Class");
     jclass methodCls = env->FindClass("java/lang/reflect/Method");
@@ -598,15 +671,16 @@ bool InstallFixHook(JNIEnv *env) {
         return false;
     }
 
-    void *dexCopy = std::malloc(kFvDexSize);
+    size_t dexSize = 0;
+    void *dexCopy = ReadExternalDex(&dexSize);
     if (dexCopy == nullptr) {
-        fv_log("S2: malloc dex 失败");
+        fv_log("S2: 外置 dex 不可用，放弃 hook");
         return false;
     }
-    std::memcpy(dexCopy, kFvDex, kFvDexSize);
-    jobject bb = env->NewDirectByteBuffer(dexCopy, static_cast<jlong>(kFvDexSize));
+    jobject bb = env->NewDirectByteBuffer(dexCopy, static_cast<jlong>(dexSize));
     if (env->ExceptionCheck() || bb == nullptr) {
         S2LogException(env, "NewDirectByteBuffer");
+        std::free(dexCopy);
         return false;
     }
     jobject dexLoader = env->NewObject(inmemCls, inmemCtor, bb, loader);
@@ -614,7 +688,7 @@ bool InstallFixHook(JNIEnv *env) {
         S2LogException(env, "new InMemoryDexClassLoader");
         return false;
     }
-    fv_log("S2: 内嵌 dex（%zu 字节）载入器就绪 -> %p", kFvDexSize, dexLoader);
+    fv_log("S2: 外置 dex（%zu 字节）载入器就绪 -> %p", dexSize, dexLoader);
 
     jclass hookerCls = LoadNamedClass(env, dexLoader, loadClassMid, "fv.Hooker");
     if (hookerCls == nullptr) return false;
@@ -770,6 +844,37 @@ void *InitThread(void *arg) {
 }  // namespace
 
 extern "C" void fv_lsplant_start(JavaVM *vm) {
+    // so 载入线程（通常是主线程）的 context ClassLoader：只捕获一次，不轮询。
+    JNIEnv *env = nullptr;
+    if (vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) == JNI_OK && env != nullptr) {
+        jclass threadCls = env->FindClass("java/lang/Thread");
+        if (!env->ExceptionCheck() && threadCls != nullptr) {
+            jmethodID curMid = env->GetStaticMethodID(threadCls, "currentThread", "()Ljava/lang/Thread;");
+            jmethodID ctxMid = env->GetMethodID(threadCls, "getContextClassLoader",
+                                                "()Ljava/lang/ClassLoader;");
+            if (!env->ExceptionCheck() && curMid != nullptr && ctxMid != nullptr) {
+                jobject t = env->CallStaticObjectMethod(threadCls, curMid);
+                if (!env->ExceptionCheck() && t != nullptr) {
+                    jobject cl = env->CallObjectMethod(t, ctxMid);
+                    if (env->ExceptionCheck()) {
+                        env->ExceptionClear();
+                        cl = nullptr;
+                    }
+                    if (cl != nullptr) {
+                        g_ctx_loader = env->NewGlobalRef(cl);
+                        env->DeleteLocalRef(cl);
+                    }
+                    env->DeleteLocalRef(t);
+                } else if (env->ExceptionCheck()) {
+                    env->ExceptionClear();
+                }
+            } else if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+            }
+        } else if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+        }
+    }
     auto *args = new InitArgs{vm};
     pthread_t tid;
     if (pthread_create(&tid, nullptr, InitThread, args) == 0) {

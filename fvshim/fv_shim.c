@@ -26,7 +26,7 @@
 
 #define FV_TAG "fvso"
 #define FV_STAGE "S1"
-#define FV_BUILD "S2.0"
+#define FV_BUILD "A1"
 
 /* 与 fv_tramp.S 中的 adrp/add 目标同名；隐藏可见性，不进动态符号表 */
 __attribute__((visibility("hidden"))) void *fv_orig[FV_SYM_COUNT];
@@ -93,7 +93,10 @@ static void fv_resolve_dir(void) {
 
 typedef jint (*fv_jni_onload_fn)(JavaVM *, void *);
 
-/* fv_lsplant.cpp：S1 后台线程初始化 LSPlant（不 hook） */
+/* fv_lsplant.cpp 用：so 所在目录（外置 dex 同目录） */
+const char *fv_get_dir(void) { return g_dir; }
+
+/* fv_lsplant.cpp：后台线程初始化 LSPlant + 载入外置 dex + Hook */
 extern void fv_lsplant_start(JavaVM *vm);
 
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
@@ -161,7 +164,18 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
     }
 
     fv_log("S0 转发就绪: 25 个跳板已指向原库");
-    fv_lsplant_start(vm);
+
+    /* A 实验版：只认外置 dex（files/fv_hooker.dex）。没有就什么都不做，不轮询。 */
+    char dex_path[600];
+    snprintf(dex_path, sizeof(dex_path), "%s/fv_hooker.dex", g_dir);
+    struct stat dexst;
+    if (stat(dex_path, &dexst) == 0 && dexst.st_size > 0) {
+        fv_log("外置 dex 存在: %s | size=%ld 字节 -> 启动 LSPlant + Hook", dex_path,
+               (long)dexst.st_size);
+        fv_lsplant_start(vm);
+    } else {
+        fv_log("未发现外置 dex（%s）：跳过 LSPlant 初始化与 hook，仅保留原库转发", dex_path);
+    }
     g_in_load = 0;
     return JNI_VERSION_1_6;
 }

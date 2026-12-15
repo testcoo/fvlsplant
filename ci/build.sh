@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# 编译 S1 版 liburldb.so + libshadowhook_nothing.so（arm64-v8a, Android 8+）
-#   S0 25 个 JNI 跳板转发 + LSPlant master(静态) + ShadowHook main(静态)，
-#   后台只做 lsplant::Init，不执行任何 Hook。
+# A 实验版（外置 dex）：编译 liburldb.so + libshadowhook_nothing.so（arm64-v8a, Android 8+）
+#   25 个 JNI 跳板转发 + LSPlant master(静态) + ShadowHook main(静态)；
+#   不再内嵌 dex，运行时只读 files/fv_hooker.dex（缺失则跳过全部 hook 初始化）。
 #   ShadowHook 初始化需要同目录的 libshadowhook_nothing.so（soinfo 布局扫描）。
 #
 # 需要环境变量：
@@ -64,22 +64,6 @@ git -C "$WORK/xz-embedded" fetch -q --depth 1 origin "$XZEMBED_SHA"
 git -C "$WORK/xz-embedded" checkout -q FETCH_HEAD
 echo "  xz-embedded: $(git -C "$WORK/xz-embedded" rev-parse --short HEAD)"
 
-echo "== 2.7 生成 hooker dex（javac + d8）=="
-R8_VERSION="9.6.2"
-R8_JAR="$WORK/r8-${R8_VERSION}.jar"
-command -v javac >/dev/null || { echo "FATAL: 找不到 javac"; exit 2; }
-javac -version
-rm -rf "$WORK/java" "$WORK/gen"
-mkdir -p "$WORK/java/classes" "$WORK/java/dex" "$WORK/gen"
-javac --release 8 -encoding UTF-8 -d "$WORK/java/classes" "$ROOT/hooks/fv/Hooker.java"
-if [ ! -f "$R8_JAR" ]; then
-    curl -fsSL "https://maven.google.com/com/android/tools/r8/${R8_VERSION}/r8-${R8_VERSION}.jar" -o "$R8_JAR"
-fi
-java -cp "$R8_JAR" com.android.tools.r8.D8 --min-api 26 --output "$WORK/java/dex" "$WORK/java/classes/fv/Hooker.class"
-ls -l "$WORK/java/dex"
-python3 "$ROOT/ci/embed_dex.py" "$WORK/java/dex/classes.dex" "$WORK/gen/fv_dex_gen.h"
-head -n 3 "$WORK/gen/fv_dex_gen.h"
-
 echo "== 3. 准备 libcxx prefab ($LIBCXX_VERSION) =="
 rm -rf "$WORK/libcxx-root" "$WORK/prefab-cmake"
 mkdir -p "$WORK/libcxx-root" "$WORK/prefab-cmake"
@@ -114,7 +98,6 @@ cmake -S "$ROOT/ci" -B "$BUILD_DIR" -G Ninja \
     -DLS_PLANT_SRC="$WORK/LSPlant" \
     -DSHADOWHOOK_SRC="$WORK/android-inline-hook" \
     -DXZ_EMBEDDED_SRC="$WORK/xz-embedded" \
-    -DFV_GEN_DIR="$WORK/gen" \
     -Dcxx_DIR="$WORK/prefab-cmake"
 
 echo "== 5. 编译 urldb + shadowhook_nothing =="
