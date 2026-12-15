@@ -64,6 +64,21 @@ git -C "$WORK/xz-embedded" fetch -q --depth 1 origin "$XZEMBED_SHA"
 git -C "$WORK/xz-embedded" checkout -q FETCH_HEAD
 echo "  xz-embedded: $(git -C "$WORK/xz-embedded" rev-parse --short HEAD)"
 
+echo "== 2.7 生成外置 dex 样例（javac + d8，不内嵌，仅作为可选产物发布）=="
+R8_VERSION="9.6.2"
+R8_JAR="$WORK/r8-${R8_VERSION}.jar"
+command -v javac >/dev/null || { echo "FATAL: 找不到 javac"; exit 2; }
+javac -version
+rm -rf "$WORK/java"
+mkdir -p "$WORK/java/classes" "$WORK/java/dex"
+javac --release 8 -encoding UTF-8 -d "$WORK/java/classes" "$ROOT/hooks/fv/Hooker.java"
+if [ ! -f "$R8_JAR" ]; then
+    curl -fsSL "https://maven.google.com/com/android/tools/r8/${R8_VERSION}/r8-${R8_VERSION}.jar" -o "$R8_JAR"
+fi
+java -cp "$R8_JAR" com.android.tools.r8.D8 --min-api 26 --output "$WORK/java/dex" "$WORK/java/classes/fv/Hooker.class"
+cp "$WORK/java/dex/classes.dex" "$OUT/fv_hooker.dex"
+ls -l "$OUT/fv_hooker.dex"
+
 echo "== 3. 准备 libcxx prefab ($LIBCXX_VERSION) =="
 rm -rf "$WORK/libcxx-root" "$WORK/prefab-cmake"
 mkdir -p "$WORK/libcxx-root" "$WORK/prefab-cmake"

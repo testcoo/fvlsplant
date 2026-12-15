@@ -81,9 +81,10 @@ jobs:
           git init -q -b out-extdex
           cp "$GITHUB_WORKSPACE/dist/liburldb.so" liburldb.so
           cp "$GITHUB_WORKSPACE/dist/libshadowhook_nothing.so" libshadowhook_nothing.so
-          sha256sum liburldb.so libshadowhook_nothing.so > sha256sum.txt
+          cp "$GITHUB_WORKSPACE/dist/fv_hooker.dex" fv_hooker.dex
+          sha256sum liburldb.so libshadowhook_nothing.so fv_hooker.dex > sha256sum.txt
           cp "$GITHUB_WORKSPACE/build.log" build.log
-          git add liburldb.so libshadowhook_nothing.so sha256sum.txt build.log
+          git add liburldb.so libshadowhook_nothing.so fv_hooker.dex sha256sum.txt build.log
           git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -qm "build ${GITHUB_SHA}"
           git push -q --force "https://x-access-token:${{ github.token }}@github.com/${GITHUB_REPOSITORY}.git" out-extdex:out-extdex
 
@@ -95,3 +96,4 @@ jobs:
           path: |
             dist/liburldb.so
             dist/libshadowhook_nothing.so
+            dist/fv_hooker.dex
