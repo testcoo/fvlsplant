@@ -77,7 +77,13 @@ javac -version
 [ -f "$R8_JAR" ] || curl -fsSL "https://maven.google.com/com/android/tools/r8/${R8_VERSION}/r8-${R8_VERSION}.jar" -o "$R8_JAR"
 rm -rf "$WORK/java"
 mkdir -p "$WORK/java/classes" "$WORK/java/dex"
-javac --release 8 -encoding UTF-8 -cp "$RHINO_JAR" -d "$WORK/java/classes" "$ROOT/hooks/fv/Hooker.java"
+# D8 不会打包 jar 里的 .properties；生成同名的 ListResourceBundle 类（内置中英文错误消息），
+# 否则 Rhino 报错时会抛 MissingResourceException 把真实错误信息盖掉。
+python3 "$ROOT/ci/gen_rhino_messages.py" "$RHINO_JAR" "$WORK/java/gen-src"
+mapfile -t GEN_JAVA < <(find "$WORK/java/gen-src" -name '*.java' -print | sort)
+echo "  Rhino 消息资源类: ${#GEN_JAVA[@]} 个"
+javac --release 8 -encoding UTF-8 -d "$WORK/java/classes" "${GEN_JAVA[@]}"
+javac --release 8 -encoding UTF-8 -cp "$RHINO_JAR:$WORK/java/classes" -d "$WORK/java/classes" "$ROOT/hooks/fv/Hooker.java"
 SDK_HINT=""
 if [ -n "${ANDROID_HOME:-}" ]; then
     SDK_HINT="$ANDROID_HOME"

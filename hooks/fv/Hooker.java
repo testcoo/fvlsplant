@@ -32,8 +32,12 @@ import org.mozilla.javascript.Wrapper;
  * 每个注册的目标都会通过 native 的 lsplant::Hook 安装 hook，回调时分发到对应脚本函数。
  *
  * 回调约定：
- *   - 脚本自身错误/指令超限/返回值类型不符 -> 记日志，返回目标方法返回类型的默认值（引用类型为 null），
- *     不回退调用原方法；
+ *   - 实例方法：LSPlant 回调 args[0]=this，后面是参数；静态方法：args 只有参数，没有 this 占位。
+ *     ctx.argc()/arg(i)/self()/backup()/backupWith() 自动按静态/实例区分。
+ *   - 目标解析/安装逐个隔离：单个目标类、方法、描述符失败只记失败项，不影响其余 hook；
+ *     至少成功安装 1 个 hook 即视为安装成功。
+ *   - 脚本自身错误/指令超限/返回值类型不符 -> 记日志（异常类型+message+cause 链+关键堆栈），
+ *     返回目标方法返回类型的默认值（引用类型为 null），不回退调用原方法；
  *   - ctx.backup()/ctx.backupWith() 中原方法自身抛出的 Java 异常 -> 解包原样重抛；
  *   - 其他 bridge 方法（construct/call/callStatic）抛出的 Java 异常未捕获时按脚本异常处理。
  */
@@ -89,7 +93,11 @@ public class Hooker {
         this.loader = loader;
     }
 
-    /** 启动时一次：读脚本 + 编译 + 执行 onLoad(api) + 解析全部目标 + 逐个安装 hook。 */
+    /**
+     * 启动时一次：读脚本 + 编译 + 执行 onLoad(api) + 逐个解析并安装 hook。
+     * 单个 hook 的注册/解析/安装失败只记录该条失败原因，不影响其余 hook；
+     * 至少成功安装 1 个 hook 即返回 true。
+     */
     public boolean install() {
         if (installed) return true;
         if (loader == null) {
@@ -105,11 +113,12 @@ public class Hooker {
         try {
             data = readFile(path);
         } catch (Throwable t) {
-            nlog("读取脚本失败: " + path + " | " + t);
+            logThrowable("读取脚本失败: " + path + " | ", t);
             return false;
         }
         final String source = new String(data, java.nio.charset.StandardCharsets.UTF_8);
         final List<Pending> pending = new ArrayList<Pending>();
+        final List<String> rejected = new ArrayList<String>();
         Scriptable scriptScope = null;
         synchronized (JS_LOCK) {
             Context cx = FACTORY.enterContext();
@@ -129,41 +138,24 @@ public class Hooker {
                 Function onLoad = (Function) onLoadObj;
                 onLoad.call(cx, std, std, new Object[] {Context.javaToJS(api, std)});
                 pending.addAll(api.pending);
+                rejected.addAll(api.rejected);
                 scriptScope = std;
                 nlog("脚本已编译: " + path + " | " + data.length + " 字节 | 注册 " + pending.size()
-                        + " 个 hook");
+                        + " 个 hook" + (rejected.isEmpty() ? "" : " | 非法注册 " + rejected.size() + " 个"));
             } catch (LimitError e) {
                 nlog("脚本加载失败: " + e.getMessage());
                 return false;
-            } catch (RhinoException re) {
-                nlog("脚本加载失败: " + describeRhino(re));
-                return false;
             } catch (Throwable t) {
-                nlog("脚本加载异常: " + t.getClass().getName() + ": " + t.getMessage());
+                logThrowable("脚本加载失败: ", t);
                 return false;
             } finally {
                 Context.exit();
             }
         }
-        if (pending.isEmpty()) {
+        final int total = pending.size() + rejected.size();
+        if (total == 0) {
             nlog("脚本 onLoad 未注册任何 hook: " + path);
             return false;
-        }
-
-        // 先把所有目标解析完，任何一个失败都整体不安装 hook。
-        final List<Resolved> resolved = new ArrayList<Resolved>();
-        for (Pending p : pending) {
-            try {
-                Resolved r = resolve(p);
-                if (r == null) {
-                    nlog("目标解析失败，放弃安装全部 hook: " + p.id());
-                    return false;
-                }
-                resolved.add(r);
-            } catch (Throwable t) {
-                nlog("目标解析异常，放弃安装全部 hook: " + p.id() + " | " + t);
-                return false;
-            }
         }
 
         Method callback;
@@ -171,43 +163,75 @@ public class Hooker {
             callback = HookSite.class.getDeclaredMethod("callback", Object[].class);
             callback.setAccessible(true);
         } catch (Throwable t) {
-            nlog("获取 callback 方法失败: " + t);
+            logThrowable("获取 callback 方法失败: ", t);
             return false;
         }
 
         final Scriptable scopeRef = scriptScope;
-        int okCount = 0;
-        for (Resolved r : resolved) {
-            HookSite site = new HookSite(r.id, loader, scopeRef, r.returnType, r.handler);
+        final List<String> failures = new ArrayList<String>();
+        failures.addAll(rejected);
+        final List<String> okIds = new ArrayList<String>();
+        int idx = 0;
+        for (Pending p : pending) {
+            idx++;
+            final String id = p.id();
+            final String pos = idx + "/" + pending.size();
+            Resolved r;
+            try {
+                r = resolve(p);
+            } catch (Throwable t) {
+                String reason = "解析失败: " + t.getClass().getSimpleName() + ": " + safeMessage(t);
+                failures.add(id + " -> " + reason);
+                nlog("[失败 " + pos + "] " + id + " | " + reason);
+                continue;
+            }
+            HookSite site = new HookSite(r.id, loader, scopeRef, r.returnType, r.handler, r.isStatic);
             KEEPALIVE.add(site);
-            nlog("调用 lsplant::Hook(" + r.id + ") ...");
+            nlog("调用 lsplant::Hook(" + id + ") ...");
             Method backup = null;
+            Throwable hookErr = null;
             try {
                 synchronized (site.installLock) {
                     backup = hook(r.target, site, callback);
                     if (backup != null) site.backup = backup;
                 }
             } catch (Throwable t) {
-                nlog("lsplant::Hook 异常 " + r.id + ": " + t);
+                hookErr = t;
             }
             if (backup == null) {
-                nlog("hook 安装失败: " + r.id + "（已成功 " + okCount + "/" + resolved.size() + "）");
-                return false;
+                String reason = hookErr != null
+                        ? "安装异常: " + hookErr.getClass().getSimpleName() + ": " + safeMessage(hookErr)
+                        : "lsplant::Hook 返回 null";
+                failures.add(id + " -> " + reason);
+                nlog("[失败 " + pos + "] " + id + " | " + reason);
+                if (hookErr != null) logThrowable("安装异常堆栈: ", hookErr);
+                continue;
             }
-            okCount++;
-            nlog("hook 安装成功！" + r.id + " backup=0x"
+            okIds.add(id);
+            nlog("hook 安装成功！" + id + " (" + (r.isStatic ? "静态" : "实例") + ") backup=0x"
                     + Integer.toHexString(System.identityHashCode(backup)));
         }
-        installed = true;
-        nlog("全部 hook 安装完成，共 " + okCount + " 个: " + describeResolved(resolved));
+        installed = !okIds.isEmpty();
+        if (failures.isEmpty()) {
+            nlog("全部 hook 安装完成，共 " + okIds.size() + " 个: " + joinIds(okIds));
+        } else {
+            nlog("hook 安装完成：成功 " + okIds.size() + " / 失败 " + failures.size() + " / 共 " + total);
+            for (int i = 0; i < failures.size(); i++) {
+                nlog("  失败项: " + failures.get(i));
+            }
+        }
+        if (!installed) {
+            nlog("未安装任何 hook（共 " + total + " 条注册全部失败）");
+            return false;
+        }
         return true;
     }
 
-    private static String describeResolved(List<Resolved> list) {
+    private static String joinIds(List<String> ids) {
         StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < list.size(); i++) {
+        for (int i = 0; i < ids.size(); i++) {
             if (i > 0) sb.append(", ");
-            sb.append(list.get(i).id);
+            sb.append(ids.get(i));
         }
         return sb.toString();
     }
@@ -216,28 +240,44 @@ public class Hooker {
     public static final class Api {
         private final ClassLoader loader;
         private final List<Pending> pending = new ArrayList<Pending>();
+        /** api.hook 参数非法/重复注册的记录（不抛异常，不影响其他 hook）。 */
+        private final List<String> rejected = new ArrayList<String>();
 
         Api(ClassLoader loader) {
             this.loader = loader;
         }
 
-        /** 注册一个 hook。descriptor 为 JNI 方法描述符，例如 d(f0.e,int,int) 对应 "(Lf0/e;II)Lf0/e;"。 */
+        /** 注册一个 hook。descriptor 为 JNI 方法描述符，例如 d(f0.e,int,int) 对应 "(Lf0/e;II)Lf0/c;"。 */
         public void hook(String className, String methodName, String descriptor, Object handler) {
-            if (className == null || className.isEmpty() || methodName == null || methodName.isEmpty()
-                    || descriptor == null || descriptor.isEmpty()) {
-                throw new IllegalArgumentException("api.hook 参数不能为空");
+            String bad = null;
+            if (className == null || className.isEmpty()) {
+                bad = "className 为空";
+            } else if (methodName == null || methodName.isEmpty()) {
+                bad = "methodName 为空";
+            } else if (descriptor == null || descriptor.isEmpty()) {
+                bad = "descriptor 为空";
+            } else if (!(handler instanceof Function)) {
+                bad = "第 4 个参数必须是函数: "
+                        + (handler == null ? "null" : handler.getClass().getName());
             }
-            if (!(handler instanceof Function)) {
-                throw new IllegalArgumentException("api.hook 第 4 个参数必须是函数: "
-                        + (handler == null ? "null" : handler.getClass().getName()));
-            }
-            Pending p = new Pending(className.replace('/', '.'), methodName.trim(), descriptor.trim(),
-                    (Function) handler);
-            for (Pending e : pending) {
-                if (e.className.equals(p.className) && e.methodName.equals(p.methodName)
-                        && e.descriptor.equals(p.descriptor)) {
-                    throw new IllegalArgumentException("重复注册 hook: " + p.id());
+            Pending p = null;
+            if (bad == null) {
+                p = new Pending(className.replace('/', '.'), methodName.trim(), descriptor.trim(),
+                        (Function) handler);
+                for (Pending e : pending) {
+                    if (e.className.equals(p.className) && e.methodName.equals(p.methodName)
+                            && e.descriptor.equals(p.descriptor)) {
+                        bad = "重复注册同一目标";
+                        break;
+                    }
                 }
+            }
+            if (bad != null) {
+                String id = (className == null ? "?" : className) + "." + (methodName == null ? "?" : methodName)
+                        + (descriptor == null ? "?" : descriptor);
+                rejected.add(id + " -> api.hook 参数非法: " + bad);
+                nlog("api.hook 注册失败: " + id + " | " + bad);
+                return;
             }
             pending.add(p);
         }
@@ -274,12 +314,14 @@ public class Hooker {
         final Method target;
         final Class<?> returnType;
         final Function handler;
+        final boolean isStatic;
 
         Resolved(String id, Method target, Function handler) {
             this.id = id;
             this.target = target;
             this.returnType = target.getReturnType();
             this.handler = handler;
+            this.isStatic = Modifier.isStatic(target.getModifiers());
         }
     }
 
@@ -293,15 +335,16 @@ public class Hooker {
         } catch (NoSuchMethodException e) {
             nlog("类 " + p.className + " 没有方法 " + p.methodName + p.descriptor);
             dumpDeclaredMethods(cls, p.className);
-            return null;
+            throw new NoSuchMethodException(p.className + "." + p.methodName + p.descriptor
+                    + " 不存在（或参数/描述符不匹配）");
         }
         if (m.getReturnType() != d.returnType) {
-            nlog("方法 " + p.className + "." + p.methodName + p.descriptor + " 返回类型不一致: 实际 "
-                    + m.getReturnType().getName());
-            return null;
+            throw new IllegalArgumentException("返回类型不一致: 描述符为 " + d.returnType.getName()
+                    + "，实际声明为 " + m.getReturnType().getName());
         }
         m.setAccessible(true);
-        nlog("找到目标方法 " + p.id() + " -> 0x" + hexOf(m));
+        boolean isStatic = Modifier.isStatic(m.getModifiers());
+        nlog("找到目标方法 " + p.id() + " (" + (isStatic ? "静态" : "实例") + ") -> 0x" + hexOf(m));
         return new Resolved(p.id(), m, p.handler);
     }
 
@@ -404,16 +447,18 @@ public class Hooker {
         private final Scriptable scope;
         private final Class<?> returnType;
         private final Function handler;
+        private final boolean isStatic;
         final Object installLock = new Object();
         Method backup;
 
         HookSite(String id, ClassLoader loader, Scriptable scope, Class<?> returnType,
-                 Function handler) {
+                 Function handler, boolean isStatic) {
             this.id = id;
             this.loader = loader;
             this.scope = scope;
             this.returnType = returnType;
             this.handler = handler;
+            this.isStatic = isStatic;
         }
 
         /** LSPlant 回调入口（由 native 通过反射 Method 调用）。 */
@@ -426,8 +471,13 @@ public class Hooker {
                 nlog("callback 时 backup 未就绪: " + id);
                 return defaultValue(returnType);
             }
-            if (args == null || args.length < 1) {
-                nlog("callback 参数非法: " + id);
+            // LSPlant：实例方法 args[0] = this，后面是参数；静态方法没有 this 占位，args 只有参数。
+            if (args == null) {
+                nlog("callback 参数非法(null): " + id);
+                return defaultValue(returnType);
+            }
+            if (!isStatic && args.length < 1) {
+                nlog("callback 参数非法(实例方法缺少 this): " + id);
                 return defaultValue(returnType);
             }
             Ctx ctx = new Ctx(this, args);
@@ -448,10 +498,8 @@ public class Hooker {
                     Throwable javaEx = bridgeThrowable(t, ctx.lastBridgeThrowable);
                     if (javaEx != null) {
                         pendingJava = javaEx;
-                    } else if (t instanceof RhinoException) {
-                        nlog("脚本异常: " + describeRhino((RhinoException) t));
                     } else {
-                        nlog("脚本异常(非 Rhino): " + t.getClass().getName() + ": " + t.getMessage());
+                        logThrowable("脚本异常: ", t);
                     }
                 } finally {
                     Context.exit();
@@ -537,16 +585,103 @@ public class Hooker {
         return null;
     }
 
-    private static String describeRhino(RhinoException re) {
-        String msg;
+    private static String safeMessage(Throwable t) {
         try {
-            msg = re.details();
-        } catch (Throwable t) {
-            msg = null;
+            String m = t.getMessage();
+            return m == null ? "" : m;
+        } catch (Throwable e) {
+            return "(getMessage 失败: " + e.getClass().getName() + ")";
         }
-        if (msg == null || msg.isEmpty()) msg = re.getMessage();
-        return re.getClass().getSimpleName() + ": " + msg + " @" + re.sourceName() + ":"
-                + re.lineNumber() + ":" + re.columnNumber();
+    }
+
+    private static String describeThrowable(Throwable t) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(t.getClass().getName()).append(": ").append(safeMessage(t));
+        if (t instanceof RhinoException) {
+            RhinoException re = (RhinoException) t;
+            try {
+                String details = re.details();
+                if (details != null && !details.isEmpty() && !details.equals(safeMessage(t))) {
+                    sb.append(" | details=").append(details);
+                }
+            } catch (Throwable ignored) {
+            }
+            try {
+                sb.append(" @").append(re.sourceName()).append(":").append(re.lineNumber())
+                        .append(":").append(re.columnNumber());
+            } catch (Throwable ignored) {
+            }
+        }
+        if (t instanceof java.util.MissingResourceException) {
+            java.util.MissingResourceException mre = (java.util.MissingResourceException) t;
+            try {
+                sb.append(" | key=").append(mre.getKey()).append(" baseName=").append(mre.getClassName());
+            } catch (Throwable ignored) {
+            }
+        }
+        return sb.toString();
+    }
+
+    /**
+     * 记录异常：类型 + message + cause 链（最多 8 层）+ 关键堆栈（最多 12 帧）。
+     * 不再只打顶层 message，也不会因格式化二次异常吞掉日志。
+     */
+    private static void logThrowable(String prefix, Throwable t) {
+        try {
+            if (t == null) {
+                nlog(prefix + "(null)");
+                return;
+            }
+            java.util.IdentityHashMap<Throwable, Boolean> seen =
+                    new java.util.IdentityHashMap<Throwable, Boolean>();
+            StringBuilder sb = new StringBuilder(prefix);
+            Throwable cur = t;
+            int depth = 0;
+            while (cur != null && depth < 8 && seen.put(cur, Boolean.TRUE) == null) {
+                sb.append(depth == 0 ? "" : " | Caused by: ");
+                sb.append(describeThrowable(cur));
+                cur = cur.getCause();
+                depth++;
+            }
+            nlog(sb.toString());
+            seen.clear();
+            cur = t;
+            depth = 0;
+            while (cur != null && depth < 8 && seen.put(cur, Boolean.TRUE) == null) {
+                logFrames(cur, depth);
+                cur = cur.getCause();
+                depth++;
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void logFrames(Throwable t, int depth) {
+        try {
+            if (t instanceof RhinoException) {
+                try {
+                    String ss = ((RhinoException) t).getScriptStackTrace();
+                    if (ss != null && !ss.isEmpty() && !"<unknown>".equals(ss)) {
+                        String[] lines = ss.split("\n");
+                        int lim = Math.min(lines.length, 12);
+                        for (int i = 0; i < lim; i++) {
+                            nlog("  脚本栈: " + lines[i]);
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            StackTraceElement[] st = t.getStackTrace();
+            if (st == null || st.length == 0) return;
+            int lim = Math.min(st.length, 12);
+            String tag = depth == 0 ? "" : " (cause " + depth + ")";
+            nlog("  堆栈" + tag + ": " + t.getClass().getName()
+                    + (st.length > lim ? "（前 " + lim + "/" + st.length + " 帧）" : ""));
+            for (int i = 0; i < lim; i++) {
+                nlog("    at " + st[i]);
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     private static byte[] readFile(String path) throws IOException {
@@ -625,16 +760,21 @@ public class Hooker {
             this.args = args;
         }
 
+        public boolean isStatic() {
+            return site.isStatic;
+        }
+
         public int argc() {
-            return args.length > 1 ? args.length - 1 : 0;
+            return site.isStatic ? args.length : (args.length > 1 ? args.length - 1 : 0);
         }
 
         public Object self() {
+            if (site.isStatic) return null;
             return args.length > 0 ? args[0] : null;
         }
 
         public Object arg(int i) {
-            int k = i + 1;
+            int k = site.isStatic ? i : i + 1;
             return k >= 0 && k < args.length ? args[k] : null;
         }
 
@@ -642,8 +782,12 @@ public class Hooker {
         public Object backup() throws Throwable {
             Method b = site.backup;
             if (b == null) throw new IllegalStateException("backup 未就绪");
-            Object[] callArgs = new Object[args.length - 1];
-            System.arraycopy(args, 1, callArgs, 0, callArgs.length);
+            if (site.isStatic) {
+                // 静态方法：LSPlant 传的 args 就是全部参数，没有 this 占位
+                return invokeBackup(b, null, args);
+            }
+            Object[] callArgs = new Object[args.length > 1 ? args.length - 1 : 0];
+            if (args.length > 1) System.arraycopy(args, 1, callArgs, 0, callArgs.length);
             return invokeBackup(b, self(), callArgs);
         }
 
@@ -658,7 +802,7 @@ public class Hooker {
                         + " 实际 " + in.length);
             }
             Object[] callArgs = convertArgs(in, ptypes);
-            return invokeBackup(b, self(), callArgs);
+            return invokeBackup(b, site.isStatic ? null : self(), callArgs);
         }
 
         private Object invokeBackup(Method b, Object self, Object[] callArgs) throws Throwable {

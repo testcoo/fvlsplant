@@ -1,4 +1,4 @@
-// fv_lsplant.cpp —— L2 通用版（Rhino 1.7.15.1 + ES6）：外置 runner dex（files/fv_hooker.dex）
+// fv_lsplant.cpp —— L2 通用版（Rhino 1.9.3 + ES6）：外置 runner dex（files/fv_hooker.dex）
 // + 外置脚本 files/fv_hook.js，均只在启动时读取一次，不内嵌、不兜底、不轮询。
 // 目标类/方法解析、hook 注册、回调分发全部在 fv.Hooker（Java/JS）里完成；
 // native 只负责 LSPlant 初始化、加载 dex，并向 Java 暴露通用的 hook(target, site, callback)。
