@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# A 实验版（外置 dex）：编译 liburldb.so + libshadowhook_nothing.so（arm64-v8a, Android 8+）
+# B 实验版（Rhino）：编译 liburldb.so + libshadowhook_nothing.so（arm64-v8a, Android 8+）
 #   25 个 JNI 跳板转发 + LSPlant master(静态) + ShadowHook main(静态)；
-#   不再内嵌 dex，运行时只读 files/fv_hooker.dex（缺失则跳过全部 hook 初始化）。
+#   不再内嵌 dex，运行时只读外置 files/fv_hooker.dex（Rhino 1.7.15.1 + fv.Hooker）
+#   与外置脚本 files/fv_hook.js（均启动时读取一次；缺失则跳过全部 hook 初始化）。
 #   ShadowHook 初始化需要同目录的 libshadowhook_nothing.so（soinfo 布局扫描）。
 #
 # 需要环境变量：
@@ -64,20 +65,53 @@ git -C "$WORK/xz-embedded" fetch -q --depth 1 origin "$XZEMBED_SHA"
 git -C "$WORK/xz-embedded" checkout -q FETCH_HEAD
 echo "  xz-embedded: $(git -C "$WORK/xz-embedded" rev-parse --short HEAD)"
 
-echo "== 2.7 生成外置 dex 样例（javac + d8，不内嵌，仅作为可选产物发布）=="
+echo "== 2.7 生成外置 runner dex（Rhino 1.7.15.1 + fv.Hooker；不内嵌，仅作为可选产物发布）=="
+RHINO_VERSION="1.7.15.1"
+RHINO_JAR="$WORK/rhino-${RHINO_VERSION}.jar"
 R8_VERSION="9.6.2"
 R8_JAR="$WORK/r8-${R8_VERSION}.jar"
 command -v javac >/dev/null || { echo "FATAL: 找不到 javac"; exit 2; }
 javac -version
+[ -f "$RHINO_JAR" ] || curl -fsSL "https://repo1.maven.org/maven2/org/mozilla/rhino/${RHINO_VERSION}/rhino-${RHINO_VERSION}.jar" -o "$RHINO_JAR"
+[ -f "$R8_JAR" ] || curl -fsSL "https://maven.google.com/com/android/tools/r8/${R8_VERSION}/r8-${R8_VERSION}.jar" -o "$R8_JAR"
 rm -rf "$WORK/java"
 mkdir -p "$WORK/java/classes" "$WORK/java/dex"
-javac --release 8 -encoding UTF-8 -d "$WORK/java/classes" "$ROOT/hooks/fv/Hooker.java"
-if [ ! -f "$R8_JAR" ]; then
-    curl -fsSL "https://maven.google.com/com/android/tools/r8/${R8_VERSION}/r8-${R8_VERSION}.jar" -o "$R8_JAR"
+javac --release 8 -encoding UTF-8 -cp "$RHINO_JAR" -d "$WORK/java/classes" "$ROOT/hooks/fv/Hooker.java"
+SDK_HINT=""
+if [ -n "${ANDROID_HOME:-}" ]; then
+    SDK_HINT="$ANDROID_HOME"
+elif [ -n "${ANDROID_SDK_ROOT:-}" ]; then
+    SDK_HINT="$ANDROID_SDK_ROOT"
+else
+    SDK_HINT="$(cd "$NDK/../.." && pwd)"
 fi
-java -cp "$R8_JAR" com.android.tools.r8.D8 --min-api 26 --output "$WORK/java/dex" "$WORK/java/classes/fv/Hooker.class"
+ANDROID_JAR="$(ls "$SDK_HINT"/platforms/android-*/android.jar 2>/dev/null | sort -V | tail -n 1 || true)"
+D8_ARGS=(--min-api 26 --output "$WORK/java/dex")
+if [ -n "$ANDROID_JAR" ]; then
+    D8_ARGS+=(--lib "$ANDROID_JAR")
+    echo "  D8 --lib: $ANDROID_JAR"
+else
+    echo "  未找到 android.jar，D8 不带 --lib"
+fi
+java -cp "$R8_JAR" com.android.tools.r8.D8 "${D8_ARGS[@]}" "$RHINO_JAR" "$WORK/java/classes"
+ls -l "$WORK/java/dex"
+if [ -f "$WORK/java/dex/classes2.dex" ]; then
+    echo "FATAL: Rhino dex 超过单 dex 方法数上限，出现 classes2.dex"
+    exit 3
+fi
 cp "$WORK/java/dex/classes.dex" "$OUT/fv_hooker.dex"
-ls -l "$OUT/fv_hooker.dex"
+cp "$ROOT/hooks/fv_hook.js" "$OUT/fv_hook.js"
+ls -l "$OUT/fv_hooker.dex" "$OUT/fv_hook.js"
+FV_DEX="$OUT/fv_hooker.dex" python3 - <<'PY_DEX'
+import os, sys
+d = open(os.environ["FV_DEX"], "rb").read()
+if d[:4] != b"dex\n":
+    print("FATAL: fv_hooker.dex 魔数非法"); sys.exit(3)
+size = int.from_bytes(d[32:36], "little")
+if size != len(d):
+    print("FATAL: fv_hooker.dex file_size 不一致", size, len(d)); sys.exit(3)
+print("  runner dex:", len(d), "字节, 版本", d[4:7].decode())
+PY_DEX
 
 echo "== 3. 准备 libcxx prefab ($LIBCXX_VERSION) =="
 rm -rf "$WORK/libcxx-root" "$WORK/prefab-cmake"

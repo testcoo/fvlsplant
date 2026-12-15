@@ -1,4 +1,5 @@
-// fv_lsplant.cpp —— A 实验版：外置 dex（files/fv_hooker.dex，不内嵌、不兜底）。
+// fv_lsplant.cpp —— B 实验版（Rhino）：外置 runner dex（files/fv_hooker.dex，含 Rhino 1.7.15.1）
+// + 外置脚本 files/fv_hook.js，均只在启动时读取一次，不内嵌、不兜底、不轮询。
 // so 启动时只读一次外置 dex；缺失/非法则不做任何 hook（由 fv_shim.c 先判断存在性）。
 //
 // 流程（后台线程）：
@@ -424,6 +425,13 @@ void S2HookerLog(JNIEnv *env, jclass, jstring jmsg) {
     }
 }
 
+/* fv.Hooker 的 private static native String scriptPath() 实现：<dir>/fv_hook.js */
+jstring S2HookerScriptPath(JNIEnv *env, jclass) {
+    char path[700];
+    snprintf(path, sizeof(path), "%s/fv_hook.js", fv_get_dir());
+    return env->NewStringUTF(path);
+}
+
 /* JNI_OnLoad 所在线程的 context ClassLoader（兜底用，不做轮询） */
 jobject g_ctx_loader = nullptr;
 
@@ -693,12 +701,15 @@ bool InstallFixHook(JNIEnv *env) {
     jclass hookerCls = LoadNamedClass(env, dexLoader, loadClassMid, "fv.Hooker");
     if (hookerCls == nullptr) return false;
 
-    JNINativeMethod nm{};
-    nm.name = const_cast<char *>("log");
-    nm.signature = const_cast<char *>("(Ljava/lang/String;)V");
-    nm.fnPtr = reinterpret_cast<void *>(&S2HookerLog);
-    if (env->RegisterNatives(hookerCls, &nm, 1) != 0) {
-        S2LogException(env, "RegisterNatives fv.Hooker.log");
+    JNINativeMethod nms[2]{};
+    nms[0].name = const_cast<char *>("log");
+    nms[0].signature = const_cast<char *>("(Ljava/lang/String;)V");
+    nms[0].fnPtr = reinterpret_cast<void *>(&S2HookerLog);
+    nms[1].name = const_cast<char *>("scriptPath");
+    nms[1].signature = const_cast<char *>("()Ljava/lang/String;");
+    nms[1].fnPtr = reinterpret_cast<void *>(&S2HookerScriptPath);
+    if (env->RegisterNatives(hookerCls, nms, 2) != 0) {
+        S2LogException(env, "RegisterNatives fv.Hooker.log/scriptPath");
         return false;
     }
 
@@ -707,7 +718,9 @@ bool InstallFixHook(JNIEnv *env) {
         env->GetMethodID(hookerCls, "callback", "([Ljava/lang/Object;)Ljava/lang/Object;");
     jmethodID setBackupMid =
         env->GetMethodID(hookerCls, "setBackup", "(Ljava/lang/reflect/Method;)V");
-    if (env->ExceptionCheck() || hCtor == nullptr || cbMid == nullptr || setBackupMid == nullptr) {
+    jmethodID prepareMid = env->GetMethodID(hookerCls, "prepare", "()Z");
+    if (env->ExceptionCheck() || hCtor == nullptr || cbMid == nullptr || setBackupMid == nullptr ||
+        prepareMid == nullptr) {
         S2LogException(env, "fv.Hooker 方法查找");
         return false;
     }
@@ -720,6 +733,14 @@ bool InstallFixHook(JNIEnv *env) {
     jobject cbMethod = env->ToReflectedMethod(hookerCls, cbMid, JNI_FALSE);
     if (env->ExceptionCheck() || cbMethod == nullptr) {
         S2LogException(env, "ToReflectedMethod callback");
+        return false;
+    }
+
+    // 一次性读取并编译 files/fv_hook.js；脚本不可用时连 hook 都不安装。
+    jboolean prepared = env->CallBooleanMethod(hookerObj, prepareMid);
+    if (env->ExceptionCheck() || prepared != JNI_TRUE) {
+        if (env->ExceptionCheck()) S2LogException(env, "fv.Hooker.prepare");
+        fv_log("S2: 脚本未就绪，放弃安装 hook");
         return false;
     }
 

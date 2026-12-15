@@ -2,7 +2,7 @@ name: build
 
 on:
   push:
-    branches: [ extdex ]
+    branches: [ rhino ]
   workflow_dispatch:
 
 permissions:
@@ -61,7 +61,7 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP"
           rm -rf dbg && mkdir dbg && cd dbg
-          git init -q -b debug-extdex
+          git init -q -b debug-rhino
           if [ -f "$GITHUB_WORKSPACE/build.log" ]; then cp "$GITHUB_WORKSPACE/build.log" build.log; else echo "no build.log" > build.log; fi
           {
             echo "sha=$GITHUB_SHA"
@@ -70,7 +70,7 @@ jobs:
           } > meta.txt
           git add build.log meta.txt
           git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -qm "log ${GITHUB_SHA}"
-          git push -q --force "https://x-access-token:${{ github.token }}@github.com/${GITHUB_REPOSITORY}.git" debug-extdex:debug-extdex
+          git push -q --force "https://x-access-token:${{ github.token }}@github.com/${GITHUB_REPOSITORY}.git" debug-rhino:debug-rhino
 
       - name: Publish artifact to out branch
         if: success()
@@ -78,22 +78,24 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP"
           rm -rf pub && mkdir pub && cd pub
-          git init -q -b out-extdex
+          git init -q -b out-rhino
           cp "$GITHUB_WORKSPACE/dist/liburldb.so" liburldb.so
           cp "$GITHUB_WORKSPACE/dist/libshadowhook_nothing.so" libshadowhook_nothing.so
           cp "$GITHUB_WORKSPACE/dist/fv_hooker.dex" fv_hooker.dex
-          sha256sum liburldb.so libshadowhook_nothing.so fv_hooker.dex > sha256sum.txt
+          cp "$GITHUB_WORKSPACE/dist/fv_hook.js" fv_hook.js
+          sha256sum liburldb.so libshadowhook_nothing.so fv_hooker.dex fv_hook.js > sha256sum.txt
           cp "$GITHUB_WORKSPACE/build.log" build.log
-          git add liburldb.so libshadowhook_nothing.so fv_hooker.dex sha256sum.txt build.log
+          git add liburldb.so libshadowhook_nothing.so fv_hooker.dex fv_hook.js sha256sum.txt build.log
           git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -qm "build ${GITHUB_SHA}"
-          git push -q --force "https://x-access-token:${{ github.token }}@github.com/${GITHUB_REPOSITORY}.git" out-extdex:out-extdex
+          git push -q --force "https://x-access-token:${{ github.token }}@github.com/${GITHUB_REPOSITORY}.git" out-rhino:out-rhino
 
       - name: Upload artifact
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: liburldb-extdex
+          name: liburldb-rhino
           path: |
             dist/liburldb.so
             dist/libshadowhook_nothing.so
             dist/fv_hooker.dex
+            dist/fv_hook.js

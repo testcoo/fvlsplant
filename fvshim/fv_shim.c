@@ -26,7 +26,7 @@
 
 #define FV_TAG "fvso"
 #define FV_STAGE "S1"
-#define FV_BUILD "A1"
+#define FV_BUILD "B1"
 
 /* 与 fv_tramp.S 中的 adrp/add 目标同名；隐藏可见性，不进动态符号表 */
 __attribute__((visibility("hidden"))) void *fv_orig[FV_SYM_COUNT];
@@ -165,7 +165,7 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
 
     fv_log("S0 转发就绪: 25 个跳板已指向原库");
 
-    /* A 实验版：只认外置 dex（files/fv_hooker.dex）。没有就什么都不做，不轮询。 */
+    /* B 实验版（Rhino）：只认外置 dex（files/fv_hooker.dex）。没有就什么都不做，不轮询。 */
     char dex_path[600];
     snprintf(dex_path, sizeof(dex_path), "%s/fv_hooker.dex", g_dir);
     struct stat dexst;
