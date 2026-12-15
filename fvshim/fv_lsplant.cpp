@@ -1,9 +1,13 @@
 // fv_lsplant.cpp —— S1：静态链接 LSPlant(master) + ShadowHook，仅验证 Init，不做任何 Hook。
 //
 // 流程（后台线程）：
-//   1. shadowhook_init(UNIQUE)
-//   2. dl_iterate_phdr 定位 libart.so，读文件解析 .symtab/.dynsym 作为符号解析器
+//   1. shadowhook_init(UNIQUE)   需要同目录 libshadowhook_nothing.so 做 soinfo 校准
+//   2. dl_iterate_phdr 定位 libart.so，解析 .dynsym 以及 .gnu_debugdata 内嵌的 .symtab
 //   3. lsplant::Init(env, info) 并记录结果、hook 次数、符号解析命中/缺失
+//
+// Android 16 的 libart.so 被 strip 且通过 Play 系统更新后，GetMethodShorty 等内部符号
+// 不再出现在 .dynsym 中，只保留在 .gnu_debugdata（xz 压缩的 mini debug ELF）里，
+// 因此这里额外解压并解析它。
 //
 // 任何异常都只写日志，不影响 S0 的 25 个跳板转发。
 #include <jni.h>
@@ -30,6 +34,7 @@
 
 #include "lsplant.hpp"
 #include "shadowhook.h"
+#include "xz.h"
 
 extern "C" void fv_log(const char *fmt, ...);
 
@@ -39,7 +44,48 @@ bool InRange(size_t size, size_t offset, size_t need) {
     return offset <= size && need <= size - offset;
 }
 
-/* 解析磁盘上 libart.so 的符号（.symtab 优先，其次 .dynsym） */
+/* xz 解压 .gnu_debugdata（单流；输出缓冲动态增长） */
+bool XzDecompress(const uint8_t *in, size_t in_size, std::vector<uint8_t> &out) {
+    struct xz_dec *s = xz_dec_init(XZ_DYNALLOC, 1u << 26);
+    if (s == nullptr) {
+        fv_log("S1: xz_dec_init 失败");
+        return false;
+    }
+    out.clear();
+    out.reserve(4u << 20);
+
+    struct xz_buf b {};
+    b.in = in;
+    b.in_size = in_size;
+    b.in_pos = 0;
+    bool ok = false;
+    for (;;) {
+        if (out.size() == out.capacity()) {
+            if (out.capacity() >= (64u << 20)) {
+                fv_log("S1: xz 输出超过 64MB，放弃");
+                break;
+            }
+            out.reserve(out.capacity() * 2);
+        }
+        b.out = out.data() + out.size();
+        b.out_pos = 0;
+        b.out_size = out.capacity() - out.size();
+        enum xz_ret r = xz_dec_run(s, &b);
+        out.resize(out.size() + b.out_pos);
+        if (r == XZ_STREAM_END) {
+            ok = true;
+            break;
+        }
+        if (r == XZ_OK) continue;
+        fv_log("S1: xz 解压失败 ret=%d (in %zu/%zu, out %zu)", static_cast<int>(r), b.in_pos,
+               b.in_size, out.size());
+        break;
+    }
+    xz_dec_end(s);
+    return ok;
+}
+
+/* 解析磁盘上 libart.so 的符号：.symtab / .dynsym，以及 .gnu_debugdata 里的 mini .symtab */
 class ArtSymbols {
 public:
     ~ArtSymbols() {
@@ -100,16 +146,41 @@ public:
             fv_log("S1: libart 不是 64 位 ELF");
             return false;
         }
-        if (!InRange(size_, eh->e_shoff, static_cast<size_t>(eh->e_shnum) * sizeof(Elf64_Shdr))) {
+        if (!InRange(size_, eh->e_shoff, static_cast<size_t>(eh->e_shnum) * sizeof(Elf64_Shdr)) ||
+            eh->e_shstrndx >= eh->e_shnum) {
             fv_log("S1: libart section header 越界");
             return false;
         }
         const auto *sections = reinterpret_cast<const Elf64_Shdr *>(data_ + eh->e_shoff);
-        for (int i = 0; i < eh->e_shnum; ++i) {
-            if (sections[i].sh_type == SHT_SYMTAB) symtab_count_ += sections[i].sh_size / sizeof(Elf64_Sym);
-            if (sections[i].sh_type == SHT_DYNSYM) dynsym_count_ += sections[i].sh_size / sizeof(Elf64_Sym);
+        const Elf64_Shdr &shstr = sections[eh->e_shstrndx];
+        const char *shstrtab = nullptr;
+        if (InRange(size_, shstr.sh_offset, shstr.sh_size)) {
+            shstrtab = reinterpret_cast<const char *>(data_ + shstr.sh_offset);
         }
-        fv_log("S1: libart size=%zu symtab=%zu dynsym=%zu", size_, symtab_count_, dynsym_count_);
+        const uint8_t *debugdata = nullptr;
+        size_t debugdata_size = 0;
+        for (int i = 0; i < eh->e_shnum; ++i) {
+            const Elf64_Shdr &sh = sections[i];
+            if (sh.sh_type == SHT_SYMTAB) symtab_count_ += sh.sh_size / sizeof(Elf64_Sym);
+            if (sh.sh_type == SHT_DYNSYM) dynsym_count_ += sh.sh_size / sizeof(Elf64_Sym);
+            if (shstrtab != nullptr && sh.sh_name < shstr.sh_size &&
+                strcmp(shstrtab + sh.sh_name, ".gnu_debugdata") == 0 &&
+                InRange(size_, sh.sh_offset, sh.sh_size)) {
+                debugdata = data_ + sh.sh_offset;
+                debugdata_size = sh.sh_size;
+            }
+        }
+        fv_log("S1: libart size=%zu symtab=%zu dynsym=%zu debugdata=%zu", size_, symtab_count_,
+               dynsym_count_, debugdata_size);
+
+        if (debugdata != nullptr && debugdata_size > 0) {
+            if (LoadMiniDebug(debugdata, debugdata_size)) {
+                fv_log("S1: .gnu_debugdata 就绪: mini ELF %zu 字节, symtab=%zu",
+                       debug_elf_.size(), mini_symtab_count_);
+            } else {
+                fv_log("S1: .gnu_debugdata 解析失败（继续用 dynsym）");
+            }
+        }
         return true;
     }
 
@@ -136,8 +207,9 @@ public:
     }
 
     void LogStats() const {
-        fv_log("S1: 符号解析 exact %u/%u, prefix %u/%u",
-               exact_hit_.load(), exact_q_.load(), prefix_hit_.load(), prefix_q_.load());
+        fv_log("S1: 符号解析 exact %u/%u, prefix %u/%u | debugdata 命中 %u",
+               exact_hit_.load(), exact_q_.load(), prefix_hit_.load(), prefix_q_.load(),
+               debug_hit_.load());
         std::lock_guard<std::mutex> lk(miss_mu_);
         for (const auto &m : missed_) {
             fv_log("S1: 未解析符号[%s] %s", m.second ? "prefix" : "exact", m.first.c_str());
@@ -148,6 +220,37 @@ public:
     }
 
 private:
+    bool LoadMiniDebug(const uint8_t *xz_data, size_t xz_size) {
+        std::vector<uint8_t> elf;
+        if (!XzDecompress(xz_data, xz_size, elf)) return false;
+        if (elf.size() < sizeof(Elf64_Ehdr)) {
+            fv_log("S1: mini ELF 过小 (%zu)", elf.size());
+            return false;
+        }
+        const auto *eh = reinterpret_cast<const Elf64_Ehdr *>(elf.data());
+        if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0 || eh->e_ident[EI_CLASS] != ELFCLASS64) {
+            fv_log("S1: mini ELF 头非法");
+            return false;
+        }
+        if (!InRange(elf.size(), eh->e_shoff,
+                     static_cast<size_t>(eh->e_shnum) * sizeof(Elf64_Shdr))) {
+            fv_log("S1: mini ELF section header 越界");
+            return false;
+        }
+        const auto *sections = reinterpret_cast<const Elf64_Shdr *>(elf.data() + eh->e_shoff);
+        size_t syms = 0;
+        for (int i = 0; i < eh->e_shnum; ++i) {
+            if (sections[i].sh_type == SHT_SYMTAB) syms += sections[i].sh_size / sizeof(Elf64_Sym);
+        }
+        if (syms == 0) {
+            fv_log("S1: mini ELF 无 symtab");
+            return false;
+        }
+        mini_symtab_count_ = syms;
+        debug_elf_ = std::move(elf);
+        return true;
+    }
+
     void RecordMiss(std::string_view name, bool prefix) {
         std::lock_guard<std::mutex> lk(miss_mu_);
         ++miss_total_;
@@ -156,31 +259,43 @@ private:
         }
     }
 
-    void *ResolveImpl(std::string_view needle, bool prefix) const {
-        if (data_ == nullptr || size_ == 0 || bias_ == 0) return nullptr;
-        const auto *eh = reinterpret_cast<const Elf64_Ehdr *>(data_);
-        const auto *sections = reinterpret_cast<const Elf64_Shdr *>(data_ + eh->e_shoff);
+    static void *ResolveInElf(const uint8_t *elf, size_t elf_size, std::string_view needle,
+                              bool prefix, uintptr_t bias) {
+        if (elf == nullptr || elf_size < sizeof(Elf64_Ehdr) || bias == 0) return nullptr;
+        const auto *eh = reinterpret_cast<const Elf64_Ehdr *>(elf);
+        if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0 || eh->e_ident[EI_CLASS] != ELFCLASS64) {
+            return nullptr;
+        }
+        if (!InRange(elf_size, eh->e_shoff,
+                     static_cast<size_t>(eh->e_shnum) * sizeof(Elf64_Shdr))) {
+            return nullptr;
+        }
+        const auto *sections = reinterpret_cast<const Elf64_Shdr *>(elf + eh->e_shoff);
 
         for (int pass = 0; pass < 2; ++pass) {
             const uint32_t wanted = pass == 0 ? SHT_SYMTAB : SHT_DYNSYM;
             for (int i = 0; i < eh->e_shnum; ++i) {
                 const Elf64_Shdr &sh = sections[i];
                 if (sh.sh_type != wanted || sh.sh_entsize != sizeof(Elf64_Sym)) continue;
-                if (!InRange(size_, sh.sh_offset, sh.sh_size) || sh.sh_link >= eh->e_shnum) continue;
+                if (!InRange(elf_size, sh.sh_offset, sh.sh_size) || sh.sh_link >= eh->e_shnum)
+                    continue;
                 const Elf64_Shdr &str_sh = sections[sh.sh_link];
-                if (!InRange(size_, str_sh.sh_offset, str_sh.sh_size)) continue;
+                if (!InRange(elf_size, str_sh.sh_offset, str_sh.sh_size)) continue;
 
-                const auto *syms = reinterpret_cast<const Elf64_Sym *>(data_ + sh.sh_offset);
-                const char *strtab = reinterpret_cast<const char *>(data_ + str_sh.sh_offset);
+                const auto *syms = reinterpret_cast<const Elf64_Sym *>(elf + sh.sh_offset);
+                const char *strtab = reinterpret_cast<const char *>(elf + str_sh.sh_offset);
                 const size_t str_size = str_sh.sh_size;
                 const size_t count = sh.sh_size / sizeof(Elf64_Sym);
 
                 for (size_t j = 0; j < count; ++j) {
                     const Elf64_Sym &sym = syms[j];
-                    if (sym.st_shndx == SHN_UNDEF || sym.st_value == 0 || sym.st_name >= str_size) continue;
+                    if (sym.st_shndx == SHN_UNDEF || sym.st_value == 0 || sym.st_name >= str_size)
+                        continue;
                     const unsigned type = ELF64_ST_TYPE(sym.st_info);
                     if (type == STT_SECTION || type == STT_FILE) continue;
                     const char *sym_name = strtab + sym.st_name;
+                    const size_t max_len = str_size - sym.st_name;
+                    if (memchr(sym_name, '\0', max_len) == nullptr) continue;
                     bool match;
                     if (prefix) {
                         match = strncmp(sym_name, needle.data(), needle.size()) == 0;
@@ -189,12 +304,26 @@ private:
                                 memcmp(sym_name, needle.data(), needle.size()) == 0;
                     }
                     if (match) {
-                        return reinterpret_cast<void *>(bias_ + sym.st_value);
+                        return reinterpret_cast<void *>(bias + sym.st_value);
                     }
                 }
             }
         }
         return nullptr;
+    }
+
+    void *ResolveImpl(std::string_view needle, bool prefix) const {
+        void *r = ResolveInElf(data_, size_, needle, prefix, bias_);
+        if (r != nullptr) return r;
+        if (!debug_elf_.empty()) {
+            r = ResolveInElf(debug_elf_.data(), debug_elf_.size(), needle, prefix, bias_);
+            if (r != nullptr) {
+                debug_hit_.fetch_add(1, std::memory_order_relaxed);
+                fv_log("S1: [debugdata 命中] %.*s -> %p", static_cast<int>(needle.size()),
+                       needle.data(), r);
+            }
+        }
+        return r;
     }
 
     const uint8_t *data_ = nullptr;
@@ -203,7 +332,10 @@ private:
     std::string path_;
     size_t symtab_count_ = 0;
     size_t dynsym_count_ = 0;
+    std::vector<uint8_t> debug_elf_;
+    size_t mini_symtab_count_ = 0;
     std::atomic<uint32_t> exact_q_{0}, exact_hit_{0}, prefix_q_{0}, prefix_hit_{0};
+    mutable std::atomic<uint32_t> debug_hit_{0};
     mutable std::mutex miss_mu_;
     std::vector<std::pair<std::string, bool>> missed_;
     size_t miss_total_ = 0;

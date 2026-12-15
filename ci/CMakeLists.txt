@@ -16,6 +16,9 @@ endif()
 if(NOT DEFINED SHADOWHOOK_SRC)
     message(FATAL_ERROR "需要 -DSHADOWHOOK_SRC=<android-inline-hook 源码根目录>")
 endif()
+if(NOT DEFINED XZ_EMBEDDED_SRC)
+    message(FATAL_ERROR "需要 -DXZ_EMBEDDED_SRC=<xz-embedded 源码根目录>")
+endif()
 
 find_package(cxx REQUIRED CONFIG)
 
@@ -59,6 +62,21 @@ target_link_options(shadowhook_nothing PRIVATE
     -Wl,--build-id=none
     -nostdlib -nostartfiles -nodefaultlibs)
 
+# --- xz-embedded（解压 libart.so 的 .gnu_debugdata，只保留 LZMA2 + CRC32/CRC64/SHA256）---
+set(XZ_ROOT "${XZ_EMBEDDED_SRC}/linux/lib/xz")
+add_library(xz_embedded STATIC
+    "${XZ_ROOT}/xz_dec_stream.c"
+    "${XZ_ROOT}/xz_dec_lzma2.c"
+    "${XZ_ROOT}/xz_crc32.c"
+    "${XZ_ROOT}/xz_crc64.c"
+    "${XZ_ROOT}/xz_sha256.c")
+target_compile_features(xz_embedded PRIVATE c_std_99)
+target_compile_definitions(xz_embedded PUBLIC XZ_USE_CRC64 XZ_DEC_ANY_CHECK)
+target_include_directories(xz_embedded PUBLIC
+    "${XZ_EMBEDDED_SRC}/linux/include/linux"
+    "${XZ_EMBEDDED_SRC}/userspace")
+set_target_properties(xz_embedded PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
 # --- 最终产物 liburldb.so ---------------------------------------------------
 add_library(urldb SHARED
     "${CMAKE_CURRENT_SOURCE_DIR}/../fvshim/fv_shim.c"
@@ -79,6 +97,7 @@ target_link_options(urldb PRIVATE
 target_link_libraries(urldb PRIVATE
     lsplant_static
     shadowhook_static
+    xz_embedded
     cxx::cxx
     log
     z

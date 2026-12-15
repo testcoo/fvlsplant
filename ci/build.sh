@@ -32,6 +32,7 @@ python3 --version
 
 LSPLANT_SHA="afa900775f9d3a39970b0d6b7c7d4202ded61042"
 SHADOWHOOK_SHA="5a3721710b088435369fd79a2bb8f5b32df82dcd"
+XZEMBED_SHA="52f2742ffcc8e19ad8fed94c03b8b16337b28bd0"
 LIBCXX_VERSION="30.0.16248370"
 LIBCXX_URL="https://repo1.maven.org/maven2/org/lsposed/libcxx/libcxx-full/${LIBCXX_VERSION}/libcxx-full-${LIBCXX_VERSION}.aar"
 
@@ -54,6 +55,14 @@ echo "  ShadowHook:  $(git -C "$WORK/android-inline-hook" rev-parse --short HEAD
 
 echo "== 2.5 patch ShadowHook（日志接入 fvso.log；nothing lib 改同目录绝对路径）=="
 python3 "$ROOT/ci/patch_shadowhook.py" "$WORK/android-inline-hook"
+
+echo "== 2.6 获取 xz-embedded 源码 ($XZEMBED_SHA)（解压 libart .gnu_debugdata）=="
+rm -rf "$WORK/xz-embedded"
+git init -q "$WORK/xz-embedded"
+git -C "$WORK/xz-embedded" remote add origin https://github.com/tukaani-project/xz-embedded.git
+git -C "$WORK/xz-embedded" fetch -q --depth 1 origin "$XZEMBED_SHA"
+git -C "$WORK/xz-embedded" checkout -q FETCH_HEAD
+echo "  xz-embedded: $(git -C "$WORK/xz-embedded" rev-parse --short HEAD)"
 
 echo "== 3. 准备 libcxx prefab ($LIBCXX_VERSION) =="
 rm -rf "$WORK/libcxx-root" "$WORK/prefab-cmake"
@@ -88,6 +97,7 @@ cmake -S "$ROOT/ci" -B "$BUILD_DIR" -G Ninja \
     -DCXX_PREFAB_DIR="$CXX_PREFAB_DIR" \
     -DLS_PLANT_SRC="$WORK/LSPlant" \
     -DSHADOWHOOK_SRC="$WORK/android-inline-hook" \
+    -DXZ_EMBEDDED_SRC="$WORK/xz-embedded" \
     -Dcxx_DIR="$WORK/prefab-cmake"
 
 echo "== 5. 编译 urldb + shadowhook_nothing =="
