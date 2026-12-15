@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# L2 通用版（Rhino 1.7.15.1 + ES6）：编译 liburldb.so + libshadowhook_nothing.so（arm64-v8a, Android 8+）
+# L2 通用版（Rhino 1.9.3 + ES6）：编译 liburldb.so + libshadowhook_nothing.so（arm64-v8a, Android 8+）
 #   25 个 JNI 跳板转发 + LSPlant master(静态) + ShadowHook main(静态)；
 #   不再内嵌 dex，运行时只读外置 files/fv_hooker.dex（Rhino 1.7.15.1 + fv.Hooker）
 #   与外置脚本 files/fv_hook.js（均启动时读取一次；缺失则跳过全部 hook 初始化）。
@@ -67,7 +67,7 @@ git -C "$WORK/xz-embedded" checkout -q FETCH_HEAD
 echo "  xz-embedded: $(git -C "$WORK/xz-embedded" rev-parse --short HEAD)"
 
 echo "== 2.7 生成外置 runner dex（Rhino 1.7.15.1 + fv.Hooker；不内嵌，仅作为可选产物发布）=="
-RHINO_VERSION="1.7.15.1"
+RHINO_VERSION="1.9.3"
 RHINO_JAR="$WORK/rhino-${RHINO_VERSION}.jar"
 R8_VERSION="9.6.2"
 R8_JAR="$WORK/r8-${R8_VERSION}.jar"

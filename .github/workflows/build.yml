@@ -2,7 +2,7 @@ name: build
 
 on:
   push:
-    branches: [ rhino2 ]
+    branches: [ rhino193 ]
   workflow_dispatch:
 
 permissions:
@@ -61,7 +61,7 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP"
           rm -rf dbg && mkdir dbg && cd dbg
-          git init -q -b debug-rhino2
+          git init -q -b debug-rhino193
           if [ -f "$GITHUB_WORKSPACE/build.log" ]; then cp "$GITHUB_WORKSPACE/build.log" build.log; else echo "no build.log" > build.log; fi
           {
             echo "sha=$GITHUB_SHA"
@@ -70,7 +70,7 @@ jobs:
           } > meta.txt
           git add build.log meta.txt
           git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -qm "log ${GITHUB_SHA}"
-          git push -q --force "https://x-access-token:${{ github.token }}@github.com/${GITHUB_REPOSITORY}.git" debug-rhino2:debug-rhino2
+          git push -q --force "https://x-access-token:${{ github.token }}@github.com/${GITHUB_REPOSITORY}.git" debug-rhino193:debug-rhino193
 
       - name: Publish artifact to out branch
         if: success()
@@ -78,7 +78,7 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP"
           rm -rf pub && mkdir pub && cd pub
-          git init -q -b out-rhino2
+          git init -q -b out-rhino193
           cp "$GITHUB_WORKSPACE/dist/liburldb.so" liburldb.so
           cp "$GITHUB_WORKSPACE/dist/libshadowhook_nothing.so" libshadowhook_nothing.so
           cp "$GITHUB_WORKSPACE/dist/fv_hooker.dex" fv_hooker.dex
@@ -87,13 +87,13 @@ jobs:
           cp "$GITHUB_WORKSPACE/build.log" build.log
           git add liburldb.so libshadowhook_nothing.so fv_hooker.dex fv_hook.js sha256sum.txt build.log
           git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -qm "build ${GITHUB_SHA}"
-          git push -q --force "https://x-access-token:${{ github.token }}@github.com/${GITHUB_REPOSITORY}.git" out-rhino2:out-rhino2
+          git push -q --force "https://x-access-token:${{ github.token }}@github.com/${GITHUB_REPOSITORY}.git" out-rhino193:out-rhino193
 
       - name: Upload artifact
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: liburldb-rhino2
+          name: liburldb-rhino193
           path: |
             dist/liburldb.so
             dist/libshadowhook_nothing.so

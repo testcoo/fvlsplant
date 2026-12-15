@@ -24,7 +24,7 @@ import org.mozilla.javascript.WrappedException;
 import org.mozilla.javascript.Wrapper;
 
 /**
- * L2 通用 runner：位于外置 dex（files/fv_hooker.dex，含 Rhino 1.7.15.1 与本类）。
+ * L2 通用 runner：位于外置 dex（files/fv_hooker.dex，含 Rhino 1.9.3 与本类）。
  * 启动时一次性读取并编译外置脚本 files/fv_hook.js（不内嵌、不兜底、不轮询）。
  *
  * 脚本顶层必须提供 onLoad(api)：
