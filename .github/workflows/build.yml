@@ -61,7 +61,7 @@ jobs:
           } > meta.txt
           git add build.log meta.txt
           git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -qm "log ${GITHUB_SHA}"
-          git push -q --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" debug:debug
+          git push -q --force "https://x-access-token:${{ github.token }}@github.com/${GITHUB_REPOSITORY}.git" debug:debug
 
       - name: Publish artifact to out branch
         if: success()
@@ -75,7 +75,7 @@ jobs:
           cp "$GITHUB_WORKSPACE/build.log" build.log
           git add liburldb.so liburldb.so.sha256 build.log
           git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -qm "build ${GITHUB_SHA}"
-          git push -q --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" out:out
+          git push -q --force "https://x-access-token:${{ github.token }}@github.com/${GITHUB_REPOSITORY}.git" out:out
 
       - name: Upload artifact
         if: success()
