@@ -37,6 +37,7 @@
 #include "xz.h"
 
 extern "C" void fv_log(const char *fmt, ...);
+extern "C" void fv_dump(const char *name, const void *data, size_t len);
 
 namespace {
 
@@ -231,13 +232,29 @@ private:
     bool LoadMiniDebug(const uint8_t *xz_data, size_t xz_size) {
         std::vector<uint8_t> elf;
         if (!XzDecompress(xz_data, xz_size, elf)) return false;
+        {
+            char hex[96];
+            size_t n = elf.size() < 24 ? elf.size() : 24;
+            size_t p = 0;
+            for (size_t i = 0; i < n && p + 4 < sizeof(hex); ++i) {
+                p += static_cast<size_t>(snprintf(hex + p, sizeof(hex) - p, "%02x ", elf[i]));
+            }
+            hex[p] = '\0';
+            fv_log("S1: xz 解压输出 %zu 字节, 头: %s", elf.size(), hex);
+            fv_dump("fv_mini.bin", elf.data(), elf.size());
+        }
         if (elf.size() < sizeof(Elf64_Ehdr)) {
             fv_log("S1: mini ELF 过小 (%zu)", elf.size());
             return false;
         }
         const auto *eh = reinterpret_cast<const Elf64_Ehdr *>(elf.data());
-        if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0 || eh->e_ident[EI_CLASS] != ELFCLASS64) {
-            fv_log("S1: mini ELF 头非法");
+        if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0) {
+            fv_log("S1: mini ELF 魔数非法 (%02x %02x %02x %02x)", eh->e_ident[0],
+                   eh->e_ident[1], eh->e_ident[2], eh->e_ident[3]);
+            return false;
+        }
+        if (eh->e_ident[EI_CLASS] != ELFCLASS64) {
+            fv_log("S1: mini ELF class=%u (期望 2)", static_cast<unsigned>(eh->e_ident[EI_CLASS]));
             return false;
         }
         if (!InRange(elf.size(), eh->e_shoff,
