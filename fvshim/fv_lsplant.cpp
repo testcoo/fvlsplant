@@ -69,18 +69,24 @@ bool XzDecompress(const uint8_t *in, size_t in_size, std::vector<uint8_t> &out) 
     b.in_pos = 0;
     bool ok = false;
     for (;;) {
-        if (out.size() == out.capacity()) {
+        size_t base = out.size();
+        size_t chunk = out.capacity() - base;
+        if (chunk == 0) {
             if (out.capacity() >= (64u << 20)) {
                 fv_log("S1: xz 输出超过 64MB，放弃");
                 break;
             }
             out.reserve(out.capacity() * 2);
+            chunk = out.capacity() - base;
         }
-        b.out = out.data() + out.size();
+        // 关键：必须先 resize 把 size 推上去，xz 才写进 vector 的合法区域；
+        // 否则先写后 resize 会被零初始化覆盖（导致解压结果全 0）。
+        out.resize(base + chunk);
+        b.out = out.data() + base;
         b.out_pos = 0;
-        b.out_size = out.capacity() - out.size();
+        b.out_size = chunk;
         enum xz_ret r = xz_dec_run(s, &b);
-        out.resize(out.size() + b.out_pos);
+        out.resize(base + b.out_pos);
         if (r == XZ_STREAM_END) {
             ok = true;
             break;
