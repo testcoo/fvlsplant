@@ -93,7 +93,9 @@ if [ -n "$ANDROID_JAR" ]; then
 else
     echo "  未找到 android.jar，D8 不带 --lib"
 fi
-java -cp "$R8_JAR" com.android.tools.r8.D8 "${D8_ARGS[@]}" "$RHINO_JAR" "$WORK/java/classes"
+mapfile -t CLASS_FILES < <(find "$WORK/java/classes" -name '*.class' -print | sort)
+echo "  javac 产物类数: ${#CLASS_FILES[@]}"
+java -cp "$R8_JAR" com.android.tools.r8.D8 "${D8_ARGS[@]}" "$RHINO_JAR" "${CLASS_FILES[@]}"
 ls -l "$WORK/java/dex"
 if [ -f "$WORK/java/dex/classes2.dex" ]; then
     echo "FATAL: Rhino dex 超过单 dex 方法数上限，出现 classes2.dex"
