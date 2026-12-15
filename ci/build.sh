@@ -32,7 +32,7 @@ python3 --version
 LSPLANT_SHA="afa900775f9d3a39970b0d6b7c7d4202ded61042"
 SHADOWHOOK_TAG="v2.0.1"
 LIBCXX_VERSION="30.0.16248370"
-LIBCXX_URL="https://repo1.maven.org/maven2/org/lsposed/libcxx/libcxx/${LIBCXX_VERSION}/libcxx-${LIBCXX_VERSION}.aar"
+LIBCXX_URL="https://repo1.maven.org/maven2/org/lsposed/libcxx/libcxx-full/${LIBCXX_VERSION}/libcxx-full-${LIBCXX_VERSION}.aar"
 
 echo "== 1. 获取 LSPlant 源码 ($LSPLANT_SHA) =="
 rm -rf "$WORK/LSPlant"
