@@ -46,6 +46,19 @@ target_include_directories(shadowhook_static PUBLIC "${SH_ROOT}/include")
 target_link_libraries(shadowhook_static PUBLIC log)
 set_target_properties(shadowhook_static PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
+# ShadowHook 初始化时 dlopen 一个极小的 so 来扫描当前 soinfo 布局（linker hook 校准）。
+# 文件不用放到 app native lib 目录，而是和 liburldb.so 同目录，由 patch_shadowhook.py 改成绝对路径。
+add_library(shadowhook_nothing SHARED "${SH_ROOT}/nothing/sh_nothing.c")
+target_compile_options(shadowhook_nothing PRIVATE
+    -Oz -fno-ident -fno-unwind-tables -fno-asynchronous-unwind-tables)
+target_link_options(shadowhook_nothing PRIVATE
+    -Wl,-z,max-page-size=16384
+    -Wl,--strip-all
+    -Wl,--as-needed
+    -Wl,--hash-style=sysv
+    -Wl,--build-id=none
+    -nostdlib -nostartfiles -nodefaultlibs)
+
 # --- 最终产物 liburldb.so ---------------------------------------------------
 add_library(urldb SHARED
     "${CMAKE_CURRENT_SOURCE_DIR}/../fvshim/fv_shim.c"

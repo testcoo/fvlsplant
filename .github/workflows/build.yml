@@ -80,9 +80,10 @@ jobs:
           rm -rf pub && mkdir pub && cd pub
           git init -q -b out
           cp "$GITHUB_WORKSPACE/dist/liburldb.so" liburldb.so
-          sha256sum liburldb.so > liburldb.so.sha256
+          cp "$GITHUB_WORKSPACE/dist/libshadowhook_nothing.so" libshadowhook_nothing.so
+          sha256sum liburldb.so libshadowhook_nothing.so > sha256sum.txt
           cp "$GITHUB_WORKSPACE/build.log" build.log
-          git add liburldb.so liburldb.so.sha256 build.log
+          git add liburldb.so libshadowhook_nothing.so sha256sum.txt build.log
           git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -qm "build ${GITHUB_SHA}"
           git push -q --force "https://x-access-token:${{ github.token }}@github.com/${GITHUB_REPOSITORY}.git" out:out
 
@@ -91,4 +92,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: liburldb-S1
-          path: dist/liburldb.so
+          path: |
+            dist/liburldb.so
+            dist/libshadowhook_nothing.so

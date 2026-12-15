@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# 编译 S1 版 liburldb.so（arm64-v8a, Android 8+）
-#   S0 25 个 JNI 跳板转发 + LSPlant master(静态) + ShadowHook 2.0.1(静态)，
+# 编译 S1 版 liburldb.so + libshadowhook_nothing.so（arm64-v8a, Android 8+）
+#   S0 25 个 JNI 跳板转发 + LSPlant master(静态) + ShadowHook main(静态)，
 #   后台只做 lsplant::Init，不执行任何 Hook。
+#   ShadowHook 初始化需要同目录的 libshadowhook_nothing.so（soinfo 布局扫描）。
 #
 # 需要环境变量：
 #   NDK          NDK 根目录（如 /usr/local/lib/android/sdk/ndk/30.0.16248370）
@@ -30,7 +31,7 @@ ninja --version
 python3 --version
 
 LSPLANT_SHA="afa900775f9d3a39970b0d6b7c7d4202ded61042"
-SHADOWHOOK_TAG="v2.0.1"
+SHADOWHOOK_SHA="5a3721710b088435369fd79a2bb8f5b32df82dcd"
 LIBCXX_VERSION="30.0.16248370"
 LIBCXX_URL="https://repo1.maven.org/maven2/org/lsposed/libcxx/libcxx-full/${LIBCXX_VERSION}/libcxx-full-${LIBCXX_VERSION}.aar"
 
@@ -43,10 +44,16 @@ echo "  LSPlant:     $(git -C "$WORK/LSPlant" rev-parse --short HEAD)"
 echo "  DexBuilder:  $(git -C "$WORK/LSPlant/lsplant/src/main/jni/external/dex_builder" rev-parse --short HEAD)"
 ls "$WORK/LSPlant/lsplant/src/main/jni/external/dex_builder/external/parallel_hashmap" | head -n 3
 
-echo "== 2. 获取 ShadowHook 源码 ($SHADOWHOOK_TAG) =="
+echo "== 2. 获取 ShadowHook 源码 ($SHADOWHOOK_SHA) =="
 rm -rf "$WORK/android-inline-hook"
-git clone -q --depth 1 --branch "$SHADOWHOOK_TAG" https://github.com/bytedance/android-inline-hook.git "$WORK/android-inline-hook"
+git init -q "$WORK/android-inline-hook"
+git -C "$WORK/android-inline-hook" remote add origin https://github.com/bytedance/android-inline-hook.git
+git -C "$WORK/android-inline-hook" fetch -q --depth 1 origin "$SHADOWHOOK_SHA"
+git -C "$WORK/android-inline-hook" checkout -q FETCH_HEAD
 echo "  ShadowHook:  $(git -C "$WORK/android-inline-hook" rev-parse --short HEAD)"
+
+echo "== 2.5 patch ShadowHook（日志接入 fvso.log；nothing lib 改同目录绝对路径）=="
+python3 "$ROOT/ci/patch_shadowhook.py" "$WORK/android-inline-hook"
 
 echo "== 3. 准备 libcxx prefab ($LIBCXX_VERSION) =="
 rm -rf "$WORK/libcxx-root" "$WORK/prefab-cmake"
@@ -83,17 +90,22 @@ cmake -S "$ROOT/ci" -B "$BUILD_DIR" -G Ninja \
     -DSHADOWHOOK_SRC="$WORK/android-inline-hook" \
     -Dcxx_DIR="$WORK/prefab-cmake"
 
-echo "== 5. 编译 urldb =="
-cmake --build "$BUILD_DIR" --target urldb -j"$(nproc)"
+echo "== 5. 编译 urldb + shadowhook_nothing =="
+cmake --build "$BUILD_DIR" --target urldb shadowhook_nothing -j"$(nproc)"
 
 SO="$BUILD_DIR/liburldb.so"
+NOTHING="$BUILD_DIR/libshadowhook_nothing.so"
 [ -f "$SO" ] || { echo "FATAL: 未生成 $SO"; find "$BUILD_DIR" -name '*.so' | head; exit 3; }
+[ -f "$NOTHING" ] || { echo "FATAL: 未生成 $NOTHING"; find "$BUILD_DIR" -name '*.so' | head; exit 3; }
 cp -f "$SO" "$OUT/liburldb.so"
+cp -f "$NOTHING" "$OUT/libshadowhook_nothing.so"
 "$TC/llvm-strip" --strip-unneeded "$OUT/liburldb.so"
 
 echo "== 6. 产物 =="
-ls -l "$OUT/liburldb.so"
-sha256sum "$OUT/liburldb.so"
+ls -l "$OUT/liburldb.so" "$OUT/libshadowhook_nothing.so"
+sha256sum "$OUT/liburldb.so" "$OUT/libshadowhook_nothing.so"
+echo "--- nothing 动态段 ---"
+"$TC/llvm-readelf" -d "$OUT/libshadowhook_nothing.so" | grep -E 'NEEDED|SONAME|FLAGS' || true
 
 echo "== 动态段 =="
 "$TC/llvm-readelf" -d "$OUT/liburldb.so" | grep -E 'NEEDED|SONAME|FLAGS' || true

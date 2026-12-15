@@ -232,7 +232,7 @@ void *InitThread(void *arg) {
     }
     fv_log("S1: 后台线程启动 pid=%d", static_cast<int>(getpid()));
 
-    int sh_rc = shadowhook_init(SHADOWHOOK_MODE_UNIQUE, false);
+    int sh_rc = shadowhook_init(SHADOWHOOK_MODE_UNIQUE, true);
     int sh_err = shadowhook_get_init_errno();
     fv_log("S1: shadowhook %s init -> %d (errno=%d %s)", shadowhook_get_version(), sh_rc,
            sh_err, shadowhook_to_errmsg(sh_err));

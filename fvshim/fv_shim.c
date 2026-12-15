@@ -26,7 +26,7 @@
 
 #define FV_TAG "fvso"
 #define FV_STAGE "S1"
-#define FV_BUILD "S1.1"
+#define FV_BUILD "S1.2"
 
 /* 与 fv_tramp.S 中的 adrp/add 目标同名；隐藏可见性，不进动态符号表 */
 __attribute__((visibility("hidden"))) void *fv_orig[FV_SYM_COUNT];
