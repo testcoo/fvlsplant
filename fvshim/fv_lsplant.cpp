@@ -46,6 +46,14 @@ bool InRange(size_t size, size_t offset, size_t need) {
 
 /* xz 解压 .gnu_debugdata（单流；输出缓冲动态增长） */
 bool XzDecompress(const uint8_t *in, size_t in_size, std::vector<uint8_t> &out) {
+    // xz-embedded 的 CRC 查表不会自动初始化，漏掉会导致 Stream Header 校验失败
+    // （表现为 XZ_DATA_ERROR，in_pos=12）。
+    static std::once_flag s_xz_once;
+    std::call_once(s_xz_once, [] {
+        xz_crc32_init();
+        xz_crc64_init();
+    });
+
     struct xz_dec *s = xz_dec_init(XZ_DYNALLOC, 1u << 26);
     if (s == nullptr) {
         fv_log("S1: xz_dec_init 失败");
