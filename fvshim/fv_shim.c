@@ -5,12 +5,12 @@
  *   1. 顶替 files/liburldb.so 被 FV 加载时，JNI_OnLoad 先 dlopen 同目录的 liburldb_orig.so；
  *   2. 解析原库 25 个 Java_com_fooview_android_keywords_KeywordList_* 地址填入 fv_orig[]；
  *   3. fv_tramp.S 里的 25 个 naked 跳板直接跳到 fv_orig[i]；
- *   4. 调用原库的 JNI_OnLoad，并把全过程写到 同目录/fvso.log（同时打 logcat，tag=fvso）。
+ *   4. 调用原库的 JNI_OnLoad，并把过程写到 同目录/fvso.log
+ *      （不写 logcat；超过 256KB 轮转为 fvso.log.1，只保留一份旧日志）。
  *
- * 不链接任何第三方库；仅依赖 libc / libdl / liblog。
+ * 不链接任何第三方库；仅依赖 libc / libdl。
  */
 #include <jni.h>
-#include <android/log.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -24,9 +24,9 @@
 
 #include "fv_symtab.h"
 
-#define FV_TAG "fvso"
 #define FV_STAGE "S1"
-#define FV_BUILD "B5"
+#define FV_BUILD "B6"
+#define FV_LOG_MAX_BYTES (256 * 1024)
 
 /* 与 fv_tramp.S 中的 adrp/add 目标同名；隐藏可见性，不进动态符号表 */
 __attribute__((visibility("hidden"))) void *fv_orig[FV_SYM_COUNT];
@@ -44,9 +44,15 @@ void fv_log(const char *fmt, ...) {
     vsnprintf(msg, sizeof(msg), fmt, ap);
     va_end(ap);
 
-    __android_log_print(ANDROID_LOG_INFO, FV_TAG, "%s", msg);
-
     if (!g_log_ready) return;
+
+    /* 日志超过 256KB 就轮转为 fvso.log.1（只留一份旧日志），避免无限增长 */
+    struct stat lst;
+    if (stat(g_log_path, &lst) == 0 && lst.st_size >= FV_LOG_MAX_BYTES) {
+        char bak[620];
+        snprintf(bak, sizeof(bak), "%s.1", g_log_path);
+        rename(g_log_path, bak);
+    }
 
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
@@ -108,15 +114,12 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
     fv_resolve_dir();
     fv_log("==== FV shim %s (build %s) 载入 | pid=%d | dir=%s", FV_STAGE, FV_BUILD,
            (int)getpid(), g_dir);
-    fv_log("JNI env: vm=%p log=%s", (void *)vm, g_log_ready ? g_log_path : "(日志路径未知)");
 
     char orig_path[600];
     snprintf(orig_path, sizeof(orig_path), "%s/liburldb_orig.so", g_dir);
 
     struct stat st;
-    if (stat(orig_path, &st) == 0) {
-        fv_log("原库存在: %s | size=%ld bytes", orig_path, (long)st.st_size);
-    } else {
+    if (stat(orig_path, &st) != 0) {
         fv_log("原库 stat 失败: %s | errno=%d (%s)", orig_path, errno, strerror(errno));
     }
 
@@ -127,54 +130,46 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
         g_in_load = 0;
         return JNI_ERR;
     }
-    fv_log("dlopen 原库 ok: handle=%p", handle);
 
     int ok = 0;
-    int first_missing = -1;
     for (int i = 0; i < FV_SYM_COUNT; ++i) {
         void *addr = dlsym(handle, fv_sym_names[i]);
         fv_orig[i] = addr;
         if (addr != NULL) {
             ++ok;
         } else {
-            if (first_missing < 0) first_missing = i;
-            fv_log("  缺符号[%02d]: %s", i, fv_sym_names[i]);
+            fv_log("缺符号[%02d]: %s", i, fv_sym_names[i]);
         }
     }
-    fv_log("符号解析: %d/%d 成功%s", ok, FV_SYM_COUNT,
-           first_missing >= 0 ? " (有缺失!)" : "");
-    for (int i = 0; i < FV_SYM_COUNT; ++i) {
-        if (fv_orig[i] != NULL) {
-            fv_log("  [%02d] %-70s -> %p", i, fv_sym_names[i], fv_orig[i]);
-        }
-    }
-
-    fv_jni_onload_fn orig_onload = (fv_jni_onload_fn)dlsym(handle, "JNI_OnLoad");
-    if (orig_onload != NULL) {
-        jint r = orig_onload(vm, reserved);
-        fv_log("原库 JNI_OnLoad -> 0x%x (期望 0x10006 = JNI_VERSION_1_6)", (unsigned)r);
-    } else {
-        fv_log("原库未导出 JNI_OnLoad（跳过）");
-    }
-
     if (ok == 0) {
-        fv_log("FATAL 原库没有任何可用符号，放弃接管");
+        fv_log("FATAL 原库没有任何可用符号（0/%d），放弃接管", FV_SYM_COUNT);
         g_in_load = 0;
         return JNI_ERR;
     }
 
-    fv_log("S0 转发就绪: 25 个跳板已指向原库");
+    jint orig_rc = -1;
+    fv_jni_onload_fn orig_onload = (fv_jni_onload_fn)dlsym(handle, "JNI_OnLoad");
+    if (orig_onload != NULL) {
+        orig_rc = orig_onload(vm, reserved);
+    }
+    char onload_info[32];
+    if (orig_onload != NULL) {
+        snprintf(onload_info, sizeof(onload_info), "0x%x", (unsigned)orig_rc);
+    } else {
+        snprintf(onload_info, sizeof(onload_info), "(未导出)");
+    }
 
-    /* L2 通用版（Rhino 1.7.15.1 + ES6）：只认外置 dex（files/fv_hooker.dex）。没有就什么都不做，不轮询。 */
+    /* L2 通用版：只认外置 dex（files/fv_hooker.dex）。没有就什么都不做，不轮询。 */
     char dex_path[600];
     snprintf(dex_path, sizeof(dex_path), "%s/fv_hooker.dex", g_dir);
     struct stat dexst;
     if (stat(dex_path, &dexst) == 0 && dexst.st_size > 0) {
-        fv_log("外置 dex 存在: %s | size=%ld 字节 -> 启动 LSPlant + Hook", dex_path,
-               (long)dexst.st_size);
+        fv_log("转发就绪: 符号 %d/%d | 原库 JNI_OnLoad=%s | 外置 dex %ld 字节 -> 启动 hook", ok,
+               FV_SYM_COUNT, onload_info, (long)dexst.st_size);
         fv_lsplant_start(vm);
     } else {
-        fv_log("未发现外置 dex（%s）：跳过 LSPlant 初始化与 hook，仅保留原库转发", dex_path);
+        fv_log("转发就绪: 符号 %d/%d | 原库 JNI_OnLoad=%s | 未发现外置 dex（%s）跳过 hook", ok,
+               FV_SYM_COUNT, onload_info, dex_path);
     }
     g_in_load = 0;
     return JNI_VERSION_1_6;

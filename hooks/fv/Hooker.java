@@ -140,8 +140,6 @@ public class Hooker {
                 pending.addAll(api.pending);
                 rejected.addAll(api.rejected);
                 scriptScope = std;
-                nlog("脚本已编译: " + path + " | " + data.length + " 字节 | 注册 " + pending.size()
-                        + " 个 hook" + (rejected.isEmpty() ? "" : " | 非法注册 " + rejected.size() + " 个"));
             } catch (LimitError e) {
                 nlog("脚本加载失败: " + e.getMessage());
                 return false;
@@ -187,7 +185,6 @@ public class Hooker {
             }
             HookSite site = new HookSite(r.id, loader, scopeRef, r.returnType, r.handler, r.isStatic);
             KEEPALIVE.add(site);
-            nlog("调用 lsplant::Hook(" + id + ") ...");
             Method backup = null;
             Throwable hookErr = null;
             try {
@@ -208,32 +205,13 @@ public class Hooker {
                 continue;
             }
             okIds.add(id);
-            nlog("hook 安装成功！" + id + " (" + (r.isStatic ? "静态" : "实例") + ") backup=0x"
-                    + Integer.toHexString(System.identityHashCode(backup)));
         }
         installed = !okIds.isEmpty();
-        if (failures.isEmpty()) {
-            nlog("全部 hook 安装完成，共 " + okIds.size() + " 个: " + joinIds(okIds));
-        } else {
-            nlog("hook 安装完成：成功 " + okIds.size() + " / 失败 " + failures.size() + " / 共 " + total);
-            for (int i = 0; i < failures.size(); i++) {
-                nlog("  失败项: " + failures.get(i));
-            }
+        nlog("hook 安装完成：成功 " + okIds.size() + " / 失败 " + failures.size() + " / 共 " + total);
+        for (int i = 0; i < failures.size(); i++) {
+            nlog("  失败项: " + failures.get(i));
         }
-        if (!installed) {
-            nlog("未安装任何 hook（共 " + total + " 条注册全部失败）");
-            return false;
-        }
-        return true;
-    }
-
-    private static String joinIds(List<String> ids) {
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < ids.size(); i++) {
-            if (i > 0) sb.append(", ");
-            sb.append(ids.get(i));
-        }
-        return sb.toString();
+        return installed;
     }
 
     /** 暴露给 onLoad 的注册接口。 */
@@ -327,7 +305,6 @@ public class Hooker {
 
     private Resolved resolve(Pending p) throws Exception {
         Class<?> cls = findClass(loader, p.className);
-        nlog("已加载类 " + p.className + " -> 0x" + hexOf(cls));
         Descriptor d = parseDescriptor(p.descriptor, loader);
         Method m;
         try {
@@ -343,8 +320,6 @@ public class Hooker {
                     + "，实际声明为 " + m.getReturnType().getName());
         }
         m.setAccessible(true);
-        boolean isStatic = Modifier.isStatic(m.getModifiers());
-        nlog("找到目标方法 " + p.id() + " (" + (isStatic ? "静态" : "实例") + ") -> 0x" + hexOf(m));
         return new Resolved(p.id(), m, p.handler);
     }
 
@@ -436,12 +411,10 @@ public class Hooker {
         return Class.forName(n, false, loader);
     }
 
-    private static String hexOf(Object o) {
-        return Integer.toHexString(System.identityHashCode(o));
-    }
-
     /** 每个 hook 目标的实例；作为 LSPlant hooker object，靠 this 区分目标。 */
     public static final class HookSite {
+        /** 同类回调错误 5 秒内只详细打一次日志。 */
+        private static final long ERROR_REPEAT_MS = 5000L;
         private final String id;
         private final ClassLoader loader;
         private final Scriptable scope;
@@ -450,6 +423,9 @@ public class Hooker {
         private final boolean isStatic;
         final Object installLock = new Object();
         Method backup;
+        private String errKey;
+        private long errAt;
+        private int errSkipped;
 
         HookSite(String id, ClassLoader loader, Scriptable scope, Class<?> returnType,
                  Function handler, boolean isStatic) {
@@ -491,15 +467,14 @@ public class Hooker {
                     g_used.get()[0] = 0;
                     Object jsArg = Context.javaToJS(ctx, scope);
                     Object raw = handler.call(cx, scope, scope, new Object[] {jsArg});
-                    result = normalizeReturn(raw, returnType);
-                } catch (LimitError e) {
-                    nlog("脚本异常: " + e.getMessage());
+                    result = normalizeReturn(this, raw, returnType);
                 } catch (Throwable t) {
                     Throwable javaEx = bridgeThrowable(t, ctx.lastBridgeThrowable);
                     if (javaEx != null) {
                         pendingJava = javaEx;
                     } else {
-                        logThrowable("脚本异常: ", t);
+                        String key = t.getClass().getSimpleName() + ": " + safeMessage(t);
+                        if (throttleError(key)) logThrowable("脚本异常: ", t);
                     }
                 } finally {
                     Context.exit();
@@ -507,6 +482,25 @@ public class Hooker {
             }
             if (pendingJava != null) throw pendingJava;
             return result;
+        }
+
+        /** 同类错误 5 秒内只完整打印一次；持续重复时每 5 秒补一行摘要（省略堆栈）。JS_LOCK 内调用。 */
+        private boolean throttleError(String key) {
+            long now = System.currentTimeMillis();
+            if (key.equals(errKey)) {
+                if (now - errAt < ERROR_REPEAT_MS) {
+                    errSkipped++;
+                    return false;
+                }
+                nlog("（同错误 5 秒内又发生 " + errSkipped + " 次，省略详情） " + key);
+                errAt = now;
+                errSkipped = 0;
+                return false;
+            }
+            errKey = key;
+            errAt = now;
+            errSkipped = 0;
+            return true;
         }
     }
 
@@ -555,7 +549,7 @@ public class Hooker {
         return t;
     }
 
-    private static Object normalizeReturn(Object raw, Class<?> returnType) {
+    private static Object normalizeReturn(HookSite site, Object raw, Class<?> returnType) {
         if (returnType == Void.TYPE) return null;
         if (raw == null || raw instanceof Undefined || raw == UniqueTag.NOT_FOUND) {
             return defaultValue(returnType);
@@ -565,15 +559,18 @@ public class Hooker {
                 Object v = Context.jsToJava(raw, box(returnType));
                 return v == null ? defaultValue(returnType) : v;
             } catch (Throwable t) {
-                nlog("返回值类型不匹配: 期望 " + returnType.getName() + "，JS->Java 转换失败: " + t);
+                String key = "返回值类型不匹配: 期望 " + returnType.getName()
+                        + "，JS->Java 转换失败: " + t;
+                if (site.throttleError(key)) nlog(key);
                 return defaultValue(returnType);
             }
         }
         try {
             return Context.jsToJava(raw, returnType);
         } catch (Throwable t) {
-            nlog("返回值类型不匹配: 期望 " + returnType.getName() + " 实际 " + describeValue(raw)
-                    + " | " + t.getMessage());
+            String key = "返回值类型不匹配: 期望 " + returnType.getName() + " 实际 "
+                    + describeValue(raw) + " | " + t.getMessage();
+            if (site.throttleError(key)) nlog(key);
             return null;
         }
     }
@@ -851,9 +848,7 @@ public class Hooker {
                 }
                 try {
                     c.setAccessible(true);
-                    Object obj = c.newInstance(conv);
-                    nlog("construct " + cls.getName() + "(" + joinArgs(conv) + ") 成功 -> " + obj);
-                    return obj;
+                    return c.newInstance(conv);
                 } catch (IllegalArgumentException e) {
                     last = e;
                 } catch (InvocationTargetException e) {
@@ -914,9 +909,7 @@ public class Hooker {
             }
             found.setAccessible(true);
             try {
-                Object result = found.invoke(isStatic ? null : target, convFound);
-                nlog("call " + cls.getName() + "." + name + " -> " + result);
-                return result;
+                return found.invoke(isStatic ? null : target, convFound);
             } catch (InvocationTargetException e) {
                 throw e.getCause() != null ? e.getCause() : e;
             }

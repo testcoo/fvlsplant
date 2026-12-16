@@ -14,7 +14,6 @@
 //
 // 任何异常都只写日志，不影响 S0 的 25 个跳板转发。
 #include <jni.h>
-#include <android/log.h>
 #include <dlfcn.h>
 #include <elf.h>
 #include <fcntl.h>
@@ -22,6 +21,7 @@
 #include <pthread.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -133,7 +133,6 @@ public:
             &search);
         bias_ = search.bias;
         path_ = search.path.empty() ? std::string("/apex/com.android.art/lib64/libart.so") : search.path;
-        fv_log("S1: libart 路径 %s bias=0x%zx", path_.c_str(), static_cast<size_t>(bias_));
 
         int fd = open(path_.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd < 0) {
@@ -180,8 +179,6 @@ public:
         size_t debugdata_size = 0;
         for (int i = 0; i < eh->e_shnum; ++i) {
             const Elf64_Shdr &sh = sections[i];
-            if (sh.sh_type == SHT_SYMTAB) symtab_count_ += sh.sh_size / sizeof(Elf64_Sym);
-            if (sh.sh_type == SHT_DYNSYM) dynsym_count_ += sh.sh_size / sizeof(Elf64_Sym);
             if (shstrtab != nullptr && sh.sh_name < shstr.sh_size &&
                 strcmp(shstrtab + sh.sh_name, ".gnu_debugdata") == 0 &&
                 InRange(size_, sh.sh_offset, sh.sh_size)) {
@@ -189,14 +186,8 @@ public:
                 debugdata_size = sh.sh_size;
             }
         }
-        fv_log("S1: libart size=%zu symtab=%zu dynsym=%zu debugdata=%zu", size_, symtab_count_,
-               dynsym_count_, debugdata_size);
-
         if (debugdata != nullptr && debugdata_size > 0) {
-            if (LoadMiniDebug(debugdata, debugdata_size)) {
-                fv_log("S1: .gnu_debugdata 就绪: mini ELF %zu 字节, symtab=%zu",
-                       debug_elf_.size(), mini_symtab_count_);
-            } else {
+            if (!LoadMiniDebug(debugdata, debugdata_size)) {
                 fv_log("S1: .gnu_debugdata 解析失败（继续用 dynsym）");
             }
         }
@@ -225,10 +216,8 @@ public:
         return r;
     }
 
-    void LogStats() const {
-        fv_log("S1: 符号解析 exact %u/%u, prefix %u/%u | debugdata 命中 %u",
-               exact_hit_.load(), exact_q_.load(), prefix_hit_.load(), prefix_q_.load(),
-               debug_hit_.load());
+    /** 只输出缺失符号（正常启动 0 行）。 */
+    void LogMisses() const {
         std::lock_guard<std::mutex> lk(miss_mu_);
         for (const auto &m : missed_) {
             fv_log("S1: 未解析符号[%s] %s", m.second ? "prefix" : "exact", m.first.c_str());
@@ -238,20 +227,20 @@ public:
         }
     }
 
+    uint32_t ExactHit() const { return exact_hit_.load(std::memory_order_relaxed); }
+    uint32_t ExactTotal() const { return exact_q_.load(std::memory_order_relaxed); }
+    uint32_t PrefixHit() const { return prefix_hit_.load(std::memory_order_relaxed); }
+    uint32_t PrefixTotal() const { return prefix_q_.load(std::memory_order_relaxed); }
+    uint32_t DebugHit() const { return debug_hit_.load(std::memory_order_relaxed); }
+    size_t MissTotal() const {
+        std::lock_guard<std::mutex> lk(miss_mu_);
+        return miss_total_;
+    }
+
 private:
     bool LoadMiniDebug(const uint8_t *xz_data, size_t xz_size) {
         std::vector<uint8_t> elf;
         if (!XzDecompress(xz_data, xz_size, elf)) return false;
-        {
-            char hex[96];
-            size_t n = elf.size() < 24 ? elf.size() : 24;
-            size_t p = 0;
-            for (size_t i = 0; i < n && p + 4 < sizeof(hex); ++i) {
-                p += static_cast<size_t>(snprintf(hex + p, sizeof(hex) - p, "%02x ", elf[i]));
-            }
-            hex[p] = '\0';
-            fv_log("S1: xz 解压输出 %zu 字节, 头: %s", elf.size(), hex);
-        }
         if (elf.size() < sizeof(Elf64_Ehdr)) {
             fv_log("S1: mini ELF 过小 (%zu)", elf.size());
             return false;
@@ -280,7 +269,6 @@ private:
             fv_log("S1: mini ELF 无 symtab");
             return false;
         }
-        mini_symtab_count_ = syms;
         debug_elf_ = std::move(elf);
         return true;
     }
@@ -351,11 +339,7 @@ private:
         if (r != nullptr) return r;
         if (!debug_elf_.empty()) {
             r = ResolveInElf(debug_elf_.data(), debug_elf_.size(), needle, prefix, bias_);
-            if (r != nullptr) {
-                debug_hit_.fetch_add(1, std::memory_order_relaxed);
-                fv_log("S1: [debugdata 命中] %.*s -> %p", static_cast<int>(needle.size()),
-                       needle.data(), r);
-            }
+            if (r != nullptr) debug_hit_.fetch_add(1, std::memory_order_relaxed);
         }
         return r;
     }
@@ -364,10 +348,7 @@ private:
     size_t size_ = 0;
     uintptr_t bias_ = 0;
     std::string path_;
-    size_t symtab_count_ = 0;
-    size_t dynsym_count_ = 0;
     std::vector<uint8_t> debug_elf_;
-    size_t mini_symtab_count_ = 0;
     std::atomic<uint32_t> exact_q_{0}, exact_hit_{0}, prefix_q_{0}, prefix_hit_{0};
     mutable std::atomic<uint32_t> debug_hit_{0};
     mutable std::mutex miss_mu_;
@@ -377,10 +358,13 @@ private:
 
 std::mutex g_hook_mu;
 std::unordered_map<void *, void *> g_hook_stubs;  // 原函数地址 -> shadowhook stub
-std::atomic<int> g_hook_ok{0};
 std::atomic<int> g_hook_fail{0};
-std::atomic<int> g_unhook_ok{0};
-std::atomic<int> g_unhook_fail{0};
+
+long long NowMs() {
+    struct timespec ts {};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<long long>(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
+}
 
 struct InitArgs {
     JavaVM *vm;
@@ -470,10 +454,7 @@ jobject GetAppClassLoaderOnce(JNIEnv *env) {
             }
             if (app != nullptr) env->DeleteLocalRef(app);
             if (atObj != nullptr) env->DeleteLocalRef(atObj);
-            if (cl != nullptr) {
-                fv_log("S2: 从 ActivityThread 拿到 app ClassLoader");
-                return cl;
-            }
+            if (cl != nullptr) return cl;
         } else {
             if (env->ExceptionCheck()) env->ExceptionClear();
         }
@@ -482,7 +463,6 @@ jobject GetAppClassLoaderOnce(JNIEnv *env) {
     }
 
     if (g_ctx_loader != nullptr) {
-        fv_log("S2: ActivityThread 未就绪，退回 JNI_OnLoad 线程的 context ClassLoader");
         return env->NewLocalRef(g_ctx_loader);
     }
     fv_log("S2: 单次尝试未拿到 app ClassLoader（不轮询，放弃 hook）");
@@ -557,8 +537,6 @@ void *ReadExternalDex(size_t *out_size) {
         std::free(buf);
         return nullptr;
     }
-    fv_log("S2: 外置 dex: %s | %zu 字节 | dex 版本 %c%c%c 校验通过", path, size,
-           (char)h[4], (char)h[5], (char)h[6]);
     *out_size = size;
     return buf;
 }
@@ -576,7 +554,6 @@ jclass LoadNamedClass(JNIEnv *env, jobject loader, jmethodID loadClassMid, const
         fv_log("S2: loadClass(\"%s\") 返回 null", name);
         return nullptr;
     }
-    fv_log("S2: 已加载类 %s -> %p", name, c);
     return static_cast<jclass>(c);
 }
 
@@ -611,10 +588,7 @@ bool InstallFixHook(JNIEnv *env) {
 
     size_t dexSize = 0;
     void *dexCopy = ReadExternalDex(&dexSize);
-    if (dexCopy == nullptr) {
-        fv_log("S2: 外置 dex 不可用，放弃 hook");
-        return false;
-    }
+    if (dexCopy == nullptr) return false;
     jobject bb = env->NewDirectByteBuffer(dexCopy, static_cast<jlong>(dexSize));
     if (env->ExceptionCheck() || bb == nullptr) {
         S2LogException(env, "NewDirectByteBuffer");
@@ -626,7 +600,6 @@ bool InstallFixHook(JNIEnv *env) {
         S2LogException(env, "new InMemoryDexClassLoader");
         return false;
     }
-    fv_log("S2: 外置 dex（%zu 字节）载入器就绪 -> %p", dexSize, dexLoader);
 
     jclass hookerCls = LoadNamedClass(env, dexLoader, loadClassMid, "fv.Hooker");
     if (hookerCls == nullptr) return false;
@@ -660,17 +633,12 @@ bool InstallFixHook(JNIEnv *env) {
         return false;
     }
 
-    fv_log("S2: 读取脚本、解析目标并安装 hook（由 fv.Hooker.install 完成）...");
     jboolean installed = env->CallBooleanMethod(hookerObj, installMid);
     if (env->ExceptionCheck()) {
         S2LogException(env, "fv.Hooker.install");
         return false;
     }
-    if (installed != JNI_TRUE) {
-        fv_log("S2: hook 未安装（脚本/目标解析/安装失败，见上方 S2 日志）");
-        return false;
-    }
-    return true;
+    return installed == JNI_TRUE;
 }
 
 
@@ -679,19 +647,18 @@ void *InitThread(void *arg) {
     JavaVM *vm = args->vm;
     delete args;
 
+    long long t0 = NowMs();
     JNIEnv *env = nullptr;
     if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK || env == nullptr) {
         fv_log("S1: AttachCurrentThread 失败");
         return nullptr;
     }
-    fv_log("S1: 后台线程启动 pid=%d", static_cast<int>(getpid()));
 
     int sh_rc = shadowhook_init(SHADOWHOOK_MODE_UNIQUE, true);
-    int sh_err = shadowhook_get_init_errno();
-    fv_log("S1: shadowhook %s init -> %d (errno=%d %s)", shadowhook_get_version(), sh_rc,
-           sh_err, shadowhook_to_errmsg(sh_err));
     if (sh_rc != 0) {
-        fv_log("S1: shadowhook 初始化失败，终止");
+        int sh_err = shadowhook_get_init_errno();
+        fv_log("S1: shadowhook %s init 失败 rc=%d errno=%d (%s)", shadowhook_get_version(), sh_rc,
+               sh_err, shadowhook_to_errmsg(sh_err));
         vm->DetachCurrentThread();
         return nullptr;
     }
@@ -719,7 +686,6 @@ void *InitThread(void *arg) {
                     std::lock_guard<std::mutex> lk(g_hook_mu);
                     g_hook_stubs[target] = stub;
                 }
-                g_hook_ok.fetch_add(1, std::memory_order_relaxed);
                 return backup;
             },
         .inline_unhooker =
@@ -730,7 +696,6 @@ void *InitThread(void *arg) {
                     auto it = g_hook_stubs.find(func);
                     if (it == g_hook_stubs.end()) {
                         fv_log("S1: unhook 未知目标 %p", func);
-                        g_unhook_fail.fetch_add(1, std::memory_order_relaxed);
                         return false;
                     }
                     stub = it->second;
@@ -740,10 +705,8 @@ void *InitThread(void *arg) {
                 if (r != 0) {
                     fv_log("S1: shadowhook_unhook(%p) 失败 errno=%d (%s)", stub, r,
                            shadowhook_to_errmsg(r));
-                    g_unhook_fail.fetch_add(1, std::memory_order_relaxed);
                     return false;
                 }
-                g_unhook_ok.fetch_add(1, std::memory_order_relaxed);
                 return true;
             },
         .art_symbol_resolver =
@@ -755,17 +718,13 @@ void *InitThread(void *arg) {
     };
 
     bool ok = lsplant::Init(env, info);
-    fv_log("S1: lsplant::Init -> %s", ok ? "成功" : "失败");
-    fv_log("S1: hook 成功=%d 失败=%d | unhook 成功=%d 失败=%d",
-           g_hook_ok.load(), g_hook_fail.load(), g_unhook_ok.load(), g_unhook_fail.load());
-    art->LogStats();
-    bool hooked = false;
-    if (ok) {
-        hooked = InstallFixHook(env);
-    }
-    fv_log("S2: 最终结果 -> %s",
-           !ok ? "lsplant::Init 失败"
-               : (hooked ? "hook 已安装" : "Init 成功但 hook 未装上（见上方 S2 日志）"));
+    bool hooked = ok && InstallFixHook(env);
+    art->LogMisses();
+    fv_log("S1: 完成 -> %s | 符号 exact %u/%u prefix %u/%u debugdata %u 缺失 %zu"
+           " | shadowhook 失败=%d | 耗时 %lldms",
+           !ok ? "lsplant 失败" : (hooked ? "hook 已安装" : "lsplant 成功但 hook 未装上"),
+           art->ExactHit(), art->ExactTotal(), art->PrefixHit(), art->PrefixTotal(),
+           art->DebugHit(), art->MissTotal(), g_hook_fail.load(), NowMs() - t0);
 
     vm->DetachCurrentThread();
     return nullptr;
