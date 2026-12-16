@@ -1,0 +1,250 @@
+== 工具版本 ==
+cmake version 4.0.3
+1.13.2.git.kitware.jobserver-pipe-1
+Android (16134705, +pgo, +bolt, +lto, +mlgo, based on r574158c) clang version 21.0.0 (https://android.googlesource.com/toolchain/llvm-project 9f872551d3c681d06fd303b36f16ed5c274735eb)
+Python 3.14.4
+== 1. 获取 LSPlant 源码 (afa900775f9d3a39970b0d6b7c7d4202ded61042) ==
+  LSPlant:     afa9007
+  DexBuilder:  ac7fb22
+CITATION.cff
+CMakeLists.txt
+LICENSE
+== 2. 获取 ShadowHook 源码 (5a3721710b088435369fd79a2bb8f5b32df82dcd) ==
+  ShadowHook:  5a37217
+== 2.5 patch ShadowHook（日志接入 fvso.log；nothing lib 改同目录绝对路径）==
+patch sh_log.h: dropped 2 INFO/DEBUG call(s), 3 WARN/ERROR call(s) -> fv_log
+patch sh_linker.c: nothing lib path -> sibling of liburldb.so
+== 2.6 获取 xz-embedded 源码 (52f2742ffcc8e19ad8fed94c03b8b16337b28bd0)（解压 libart .gnu_debugdata）==
+  xz-embedded: 52f2742
+== 2.7 生成外置 runner dex（Rhino 1.9.3 + fv.Hooker；不内嵌，仅作为可选产物发布）==
+javac 25.0.5.1
+  org/mozilla/javascript/resources/Messages.properties: 334 条消息 -> /home/runner/work/fvlsplant/fvlsplant/build/s1/java/gen-src/org/mozilla/javascript/resources/Messages.java (29970 字节源码)
+  org/mozilla/javascript/resources/Messages_zh_CN.properties: 271 条消息 -> /home/runner/work/fvlsplant/fvlsplant/build/s1/java/gen-src/org/mozilla/javascript/resources/Messages_zh_CN.java (34496 字节源码)
+  Rhino 消息资源类: 2 个
+warning: [options] source value 8 is obsolete and will be removed in a future release
+warning: [options] target value 8 is obsolete and will be removed in a future release
+warning: [options] To suppress warnings about obsolete options, use -Xlint:-options.
+3 warnings
+warning: [options] source value 8 is obsolete and will be removed in a future release
+warning: [options] target value 8 is obsolete and will be removed in a future release
+warning: [options] To suppress warnings about obsolete options, use -Xlint:-options.
+Note: /home/runner/work/fvlsplant/fvlsplant/hooks/fv/Hooker.java uses or overrides a deprecated API.
+Note: Recompile with -Xlint:deprecation for details.
+3 warnings
+  D8 --lib: /usr/local/lib/android/sdk/platforms/android-37.2/android.jar
+  javac 产物类数: 13
+total 1656
+-rw-r--r-- 1 runner runner 1694176 Dec 16 04:49 classes.dex
+-rw-r--r-- 1 runner runner 1694176 Dec 16 04:49 /home/runner/work/fvlsplant/fvlsplant/dist/fv_hooker.dex
+  runner dex: 1694176 字节, 版本 038
+== 3. 准备 libcxx prefab (30.0.16248370) ==
+abi.json
+libcxx.a
+== 4. CMake 配置 ==
+-- The C compiler identification is Clang 21.0.0
+-- The CXX compiler identification is Clang 21.0.0
+-- The ASM compiler identification is Clang with GNU-like command-line
+-- Found assembler: /usr/local/lib/android/sdk/ndk/30.0.16248370/toolchains/llvm/prebuilt/linux-x86_64/bin/clang
+-- Detecting C compiler ABI info
+-- Detecting C compiler ABI info - done
+-- Check for working C compiler: /usr/local/lib/android/sdk/ndk/30.0.16248370/toolchains/llvm/prebuilt/linux-x86_64/bin/clang - skipped
+-- Detecting C compile features
+-- Detecting C compile features - done
+-- Detecting CXX compiler ABI info
+-- Detecting CXX compiler ABI info - done
+-- Check for working CXX compiler: /usr/local/lib/android/sdk/ndk/30.0.16248370/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++ - skipped
+-- Detecting CXX compile features
+-- Detecting CXX compile features - done
+-- Detected PHMAP Version - 2.0.0
+-- Configuring done (13.0s)
+-- Generating done (0.0s)
+-- Build files have been written to: /home/runner/work/fvlsplant/fvlsplant/build/s1/build
+== 5. 编译 urldb + shadowhook_nothing ==
+[0/2] Re-checking globbed directories...
+[1/114] Scanning /home/runner/work/fvlsplant/fvlsplant/build/s1/libcxx-root/prefab/modules/cxx/include/std-modules/std.compat.cppm for CXX dependencies
+[2/114] Scanning /home/runner/work/fvlsplant/fvlsplant/build/s1/LSPlant/lsplant/src/main/jni/external/dex_builder/slicer/reader.cc for CXX dependencies
+[3/114] Scanning /home/runner/work/fvlsplant/fvlsplant/build/s1/LSPlant/lsplant/src/main/jni/external/dex_builder/dex_builder.cc for CXX dependencies
+[4/114] Scanning /home/runner/work/fvlsplant/fvlsplant/build/s1/LSPlant/lsplant/src/main/jni/external/dex_builder/dex_helper.cc for CXX dependencies
+[5/114] Scanning /home/runner/work/fvlsplant/fvlsplant/build/s1/libcxx-root/prefab/modules/cxx/include/std-modules/std.cppm for CXX dependencies
+[6/114] Generating CXX dyndep file CMakeFiles/_prefab_cxx_std23_ON.dir/CXX.dd
+[7/114] Scanning /home/runner/work/fvlsplant/fvlsplant/build/s1/LSPlant/lsplant/src/main/jni/external/dex_builder/slicer/common.cc for CXX dependencies
+[8/114] Scanning /home/runner/work/fvlsplant/fvlsplant/build/s1/LSPlant/lsplant/src/main/jni/external/dex_builder/slicer/writer.cc for CXX dependencies
+[9/114] Scanning /home/runner/work/fvlsplant/fvlsplant/build/s1/LSPlant/lsplant/src/main/jni/external/dex_builder/slicer/dex_ir.cc for CXX dependencies
+[10/114] Scanning /home/runner/work/fvlsplant/fvlsplant/build/s1/LSPlant/lsplant/src/main/jni/external/dex_builder/slicer/dex_utf8.cc for CXX dependencies
+[11/114] Scanning /home/runner/work/fvlsplant/fvlsplant/build/s1/LSPlant/lsplant/src/main/jni/external/dex_builder/slicer/dex_bytecode.cc for CXX dependencies
+[12/114] Scanning /home/runner/work/fvlsplant/fvlsplant/build/s1/LSPlant/lsplant/src/main/jni/external/dex_builder/slicer/sha1.cpp for CXX dependencies
+[13/114] Scanning /home/runner/work/fvlsplant/fvlsplant/build/s1/LSPlant/lsplant/src/main/jni/external/dex_builder/include/dex_builder.ixx for CXX dependencies
+[14/114] Scanning /home/runner/work/fvlsplant/fvlsplant/build/s1/LSPlant/lsplant/src/main/jni/external/dex_builder/include/dex_helper.ixx for CXX dependencies
+[15/114] Scanning /home/runner/work/fvlsplant/fvlsplant/build/s1/LSPlant/lsplant/src/main/jni/external/dex_builder/slicer/dex_format.cc for CXX dependencies
+[16/114] Scanning /home/runner/work/fvlsplant/fvlsplant/build/s1/LSPlant/lsplant/src/main/jni/art/runtime/art_method.cxx for CXX dependencies
+[17/114] Scanning /home/runner/work/fvlsplant/fvlsplant/build/s1/LSPlant/lsplant/src/main/jni/art/mirror/class.cxx for CXX dependencies
+[18/114] Scanning /home/runner/work/fvlsplant/fvlsplant/build/s1/LSPlant/lsplant/src/main/jni/art/runtime/class_linker.cxx for CXX dependencies
+[19/114] Scanning /home/runner/work/fvlsplant/fvlsplant/build/s1/LSPlant/lsplant/src/main/jni/art/runtime/dex_file.cxx for CXX dependencies
+[20/114] Scanning /home/runner/work/fvlsplant/fvlsplant/build/s1/LSPlant/lsplant/src/main/jni/art/runtime/gc/scoped_gc_critical_section.cxx for CXX dependencies
+[21/114] Scanning /home/runner/work/fvlsplant/fvlsplant/build/s1/LSPlant/lsplant/src/main/jni/art/runtime/handle.cxx for CXX dependencies
+[22/114] Scanning /home/runner/work/fvlsplant/fvlsplant/build/s1/LSPlant/lsplant/src/main/jni/art/runtime/jit/jit.cxx for CXX dependencies
+[23/114] Scanning /home/runner/work/fvlsplant/fvlsplant/build/s1/LSPlant/lsplant/src/main/jni/art/runtime/instrumentation.cxx for CXX dependencies
+[24/114] Scanning /home/runner/work/fvlsplant/fvlsplant/build/s1/LSPlant/lsplant/src/main/jni/lsplant.cc for CXX dependencies
+[25/114] Scanning /home/runner/work/fvlsplant/fvlsplant/build/s1/LSPlant/lsplant/src/main/jni/art/runtime/jit/jit_code_cache.cxx for CXX dependencies
+[26/114] Scanning /home/runner/work/fvlsplant/fvlsplant/build/s1/LSPlant/lsplant/src/main/jni/art/runtime/jni/jni_id_manager.cxx for CXX dependencies
+[27/114] Scanning /home/runner/work/fvlsplant/fvlsplant/build/s1/LSPlant/lsplant/src/main/jni/art/runtime/thread.cxx for CXX dependencies
+[28/114] Scanning /home/runner/work/fvlsplant/fvlsplant/build/s1/LSPlant/lsplant/src/main/jni/art/runtime/runtime.cxx for CXX dependencies
+[29/114] Scanning /home/runner/work/fvlsplant/fvlsplant/build/s1/LSPlant/lsplant/src/main/jni/art/runtime/thread_list.cxx for CXX dependencies
+[30/114] Scanning /home/runner/work/fvlsplant/fvlsplant/build/s1/LSPlant/lsplant/src/main/jni/include/utils/hook_helper.ixx for CXX dependencies
+[31/114] Scanning /home/runner/work/fvlsplant/fvlsplant/build/s1/LSPlant/lsplant/src/main/jni/include/lsplant.ixx for CXX dependencies
+[32/114] Scanning /home/runner/work/fvlsplant/fvlsplant/build/s1/LSPlant/lsplant/src/main/jni/common.cxx for CXX dependencies
+[33/114] Generating CXX dyndep file lsplant/external/dex_builder/CMakeFiles/dex_builder_static.dir/CXX.dd
+[34/114] Scanning /home/runner/work/fvlsplant/fvlsplant/build/s1/LSPlant/lsplant/src/main/jni/include/utils/type_traits.ixx for CXX dependencies
+[35/114] Scanning /home/runner/work/fvlsplant/fvlsplant/build/s1/LSPlant/lsplant/src/main/jni/include/utils/jni_helper.ixx for CXX dependencies
+[36/114] Generating CXX dyndep file lsplant/CMakeFiles/lsplant_static.dir/CXX.dd
+[37/114] Scanning /home/runner/work/fvlsplant/fvlsplant/fvshim/fv_lsplant.cpp for CXX dependencies
+[38/114] Building CXX object CMakeFiles/_prefab_cxx_std23_ON.dir/home/runner/work/fvlsplant/fvlsplant/build/s1/libcxx-root/prefab/modules/cxx/include/std-modules/std.cppm.o
+[39/114] Building CXX object CMakeFiles/_prefab_cxx_std23_ON.dir/home/runner/work/fvlsplant/fvlsplant/build/s1/libcxx-root/prefab/modules/cxx/include/std-modules/std.compat.cppm.o
+[40/114] Linking CXX static library lib_prefab_cxx_std23_ON.a
+[41/114] Building CXX object lsplant/external/dex_builder/CMakeFiles/dex_builder_static.dir/slicer/reader.cc.o
+[42/114] Building CXX object lsplant/external/dex_builder/CMakeFiles/dex_builder_static.dir/dex_helper.cc.o
+[43/114] Building CXX object lsplant/external/dex_builder/CMakeFiles/dex_builder_static.dir/slicer/common.cc.o
+[44/114] Building CXX object lsplant/external/dex_builder/CMakeFiles/dex_builder_static.dir/dex_builder.cc.o
+[45/114] Building CXX object lsplant/external/dex_builder/CMakeFiles/dex_builder_static.dir/slicer/dex_utf8.cc.o
+[46/114] Building CXX object lsplant/external/dex_builder/CMakeFiles/dex_builder_static.dir/slicer/dex_format.cc.o
+[47/114] Building CXX object lsplant/external/dex_builder/CMakeFiles/dex_builder_static.dir/slicer/sha1.cpp.o
+[48/114] Building CXX object lsplant/external/dex_builder/CMakeFiles/dex_builder_static.dir/slicer/dex_bytecode.cc.o
+[49/114] Building C object CMakeFiles/shadowhook_static.dir/home/runner/work/fvlsplant/fvlsplant/build/s1/android-inline-hook/shadowhook/src/main/cpp/arch/arm64/sh_a64.c.o
+[50/114] Building ASM object CMakeFiles/shadowhook_static.dir/home/runner/work/fvlsplant/fvlsplant/build/s1/android-inline-hook/shadowhook/src/main/cpp/arch/arm64/sh_glue.S.o
+[51/114] Building C object CMakeFiles/shadowhook_static.dir/home/runner/work/fvlsplant/fvlsplant/build/s1/android-inline-hook/shadowhook/src/main/cpp/arch/arm64/sh_inst.c.o
+[52/114] Building C object CMakeFiles/shadowhook_static.dir/home/runner/work/fvlsplant/fvlsplant/build/s1/android-inline-hook/shadowhook/src/main/cpp/common/bytesig.c.o
+[53/114] Building C object CMakeFiles/shadowhook_static.dir/home/runner/work/fvlsplant/fvlsplant/build/s1/android-inline-hook/shadowhook/src/main/cpp/common/sh_errno.c.o
+[54/114] Building C object CMakeFiles/shadowhook_static.dir/home/runner/work/fvlsplant/fvlsplant/build/s1/android-inline-hook/shadowhook/src/main/cpp/common/sh_log.c.o
+[55/114] Building C object CMakeFiles/shadowhook_static.dir/home/runner/work/fvlsplant/fvlsplant/build/s1/android-inline-hook/shadowhook/src/main/cpp/common/sh_ref.c.o
+[56/114] Building C object CMakeFiles/shadowhook_static.dir/home/runner/work/fvlsplant/fvlsplant/build/s1/android-inline-hook/shadowhook/src/main/cpp/common/sh_trampo.c.o
+[57/114] Building CXX object lsplant/external/dex_builder/CMakeFiles/dex_builder_static.dir/slicer/dex_ir.cc.o
+[58/114] Building C object CMakeFiles/shadowhook_static.dir/home/runner/work/fvlsplant/fvlsplant/build/s1/android-inline-hook/shadowhook/src/main/cpp/common/sh_util.c.o
+[59/114] Building C object CMakeFiles/shadowhook_static.dir/home/runner/work/fvlsplant/fvlsplant/build/s1/android-inline-hook/shadowhook/src/main/cpp/sh_enter.c.o
+[60/114] Building C object CMakeFiles/shadowhook_static.dir/home/runner/work/fvlsplant/fvlsplant/build/s1/android-inline-hook/shadowhook/src/main/cpp/sh_elf.c.o
+[61/114] Building C object CMakeFiles/shadowhook_static.dir/home/runner/work/fvlsplant/fvlsplant/build/s1/android-inline-hook/shadowhook/src/main/cpp/sh_island.c.o
+[62/114] Building C object CMakeFiles/shadowhook_static.dir/home/runner/work/fvlsplant/fvlsplant/build/s1/android-inline-hook/shadowhook/src/main/cpp/sh_hub.c.o
+[63/114] Building C object CMakeFiles/shadowhook_static.dir/home/runner/work/fvlsplant/fvlsplant/build/s1/android-inline-hook/shadowhook/src/main/cpp/sh_jni.c.o
+[64/114] Building C object CMakeFiles/shadowhook_static.dir/home/runner/work/fvlsplant/fvlsplant/build/s1/android-inline-hook/shadowhook/src/main/cpp/sh_recorder.c.o
+[65/114] Building C object CMakeFiles/shadowhook_static.dir/home/runner/work/fvlsplant/fvlsplant/build/s1/android-inline-hook/shadowhook/src/main/cpp/sh_linker.c.o
+[66/114] Building C object CMakeFiles/shadowhook_static.dir/home/runner/work/fvlsplant/fvlsplant/build/s1/android-inline-hook/shadowhook/src/main/cpp/sh_safe.c.o
+[67/114] Building CXX object lsplant/external/dex_builder/CMakeFiles/dex_builder_static.dir/slicer/writer.cc.o
+[68/114] Building C object CMakeFiles/shadowhook_static.dir/home/runner/work/fvlsplant/fvlsplant/build/s1/android-inline-hook/shadowhook/src/main/cpp/sh_task.c.o
+[69/114] Building C object CMakeFiles/shadowhook_static.dir/home/runner/work/fvlsplant/fvlsplant/build/s1/android-inline-hook/shadowhook/src/main/cpp/sh_xdl.c.o
+[70/114] Building C object CMakeFiles/shadowhook_static.dir/home/runner/work/fvlsplant/fvlsplant/build/s1/android-inline-hook/shadowhook/src/main/cpp/sh_switch.c.o
+[71/114] Building C object CMakeFiles/shadowhook_static.dir/home/runner/work/fvlsplant/fvlsplant/build/s1/android-inline-hook/shadowhook/src/main/cpp/third_party/xdl/xdl_iterate.c.o
+[72/114] Building C object CMakeFiles/shadowhook_static.dir/home/runner/work/fvlsplant/fvlsplant/build/s1/android-inline-hook/shadowhook/src/main/cpp/shadowhook.c.o
+[73/114] Building C object CMakeFiles/shadowhook_static.dir/home/runner/work/fvlsplant/fvlsplant/build/s1/android-inline-hook/shadowhook/src/main/cpp/third_party/xdl/xdl_linker.c.o
+[74/114] Building C object CMakeFiles/shadowhook_static.dir/home/runner/work/fvlsplant/fvlsplant/build/s1/android-inline-hook/shadowhook/src/main/cpp/third_party/xdl/xdl_lzma.c.o
+[75/114] Building C object CMakeFiles/shadowhook_static.dir/home/runner/work/fvlsplant/fvlsplant/build/s1/android-inline-hook/shadowhook/src/main/cpp/third_party/xdl/xdl_util.c.o
+[76/114] Building C object CMakeFiles/shadowhook_static.dir/home/runner/work/fvlsplant/fvlsplant/build/s1/android-inline-hook/shadowhook/src/main/cpp/third_party/xdl/xdl.c.o
+[77/114] Building C object CMakeFiles/xz_embedded.dir/home/runner/work/fvlsplant/fvlsplant/build/s1/xz-embedded/linux/lib/xz/xz_crc32.c.o
+[78/114] Building C object CMakeFiles/xz_embedded.dir/home/runner/work/fvlsplant/fvlsplant/build/s1/xz-embedded/linux/lib/xz/xz_crc64.c.o
+[79/114] Building C object CMakeFiles/xz_embedded.dir/home/runner/work/fvlsplant/fvlsplant/build/s1/xz-embedded/linux/lib/xz/xz_dec_stream.c.o
+[80/114] Generating CXX dyndep file CMakeFiles/urldb.dir/CXX.dd
+[81/114] Building C object CMakeFiles/xz_embedded.dir/home/runner/work/fvlsplant/fvlsplant/build/s1/xz-embedded/linux/lib/xz/xz_dec_lzma2.c.o
+[82/114] Building C object CMakeFiles/xz_embedded.dir/home/runner/work/fvlsplant/fvlsplant/build/s1/xz-embedded/linux/lib/xz/xz_sha256.c.o
+[83/114] Building CXX object lsplant/external/dex_builder/CMakeFiles/dex_builder_static.dir/include/dex_builder.ixx.o
+[84/114] Building CXX object lsplant/CMakeFiles/lsplant_static.dir/include/lsplant.ixx.o
+[85/114] Building CXX object lsplant/CMakeFiles/lsplant_static.dir/include/utils/type_traits.ixx.o
+[86/114] Linking C static library libshadowhook_static.a
+[87/114] Building C object CMakeFiles/shadowhook_nothing.dir/home/runner/work/fvlsplant/fvlsplant/build/s1/android-inline-hook/shadowhook/src/main/cpp/nothing/sh_nothing.c.o
+[88/114] Linking C static library libxz_embedded.a
+[89/114] Building CXX object lsplant/CMakeFiles/lsplant_static.dir/include/utils/jni_helper.ixx.o
+[90/114] Building C object CMakeFiles/urldb.dir/home/runner/work/fvlsplant/fvlsplant/fvshim/fv_shim.c.o
+[91/114] Building ASM object CMakeFiles/urldb.dir/home/runner/work/fvlsplant/fvlsplant/fvshim/fv_tramp.S.o
+[92/114] Linking C shared library libshadowhook_nothing.so
+[93/114] Building CXX object lsplant/CMakeFiles/lsplant_static.dir/include/utils/hook_helper.ixx.o
+In file included from /home/runner/work/fvlsplant/fvlsplant/build/s1/LSPlant/lsplant/src/main/jni/include/utils/hook_helper.ixx:3:
+/home/runner/work/fvlsplant/fvlsplant/build/s1/LSPlant/lsplant/src/main/jni/include/utils/hook_helper.hpp:319:16: warning: string literal operator templates are a GNU extension [-Wgnu-string-literal-operator-template]
+  319 | consteval auto operator""_sym() {
+      |                ^
+1 warning generated.
+[94/114] Building CXX object lsplant/CMakeFiles/lsplant_static.dir/art/runtime/thread.cxx.o
+[95/114] Building CXX object lsplant/CMakeFiles/lsplant_static.dir/art/runtime/thread_list.cxx.o
+[96/114] Building CXX object CMakeFiles/urldb.dir/home/runner/work/fvlsplant/fvlsplant/fvshim/fv_lsplant.cpp.o
+/home/runner/work/fvlsplant/fvlsplant/fvshim/fv_lsplant.cpp:718:5: warning: missing field 'executable_memory_allocator' initializer [-Wmissing-designated-field-initializers]
+  718 |     };
+      |     ^
+1 warning generated.
+[97/114] Building CXX object lsplant/external/dex_builder/CMakeFiles/dex_builder_static.dir/include/dex_helper.ixx.o
+[98/114] Linking CXX static library lsplant/external/dex_builder/libdex_builder_static.a
+[99/114] Building CXX object lsplant/CMakeFiles/lsplant_static.dir/common.cxx.o
+[100/114] Building CXX object lsplant/CMakeFiles/lsplant_static.dir/art/runtime/gc/scoped_gc_critical_section.cxx.o
+[101/114] Building CXX object lsplant/CMakeFiles/lsplant_static.dir/art/runtime/runtime.cxx.o
+[102/114] Building CXX object lsplant/CMakeFiles/lsplant_static.dir/art/runtime/art_method.cxx.o
+[103/114] Building CXX object lsplant/CMakeFiles/lsplant_static.dir/art/runtime/dex_file.cxx.o
+[104/114] Building CXX object lsplant/CMakeFiles/lsplant_static.dir/art/runtime/handle.cxx.o
+[105/114] Building CXX object lsplant/CMakeFiles/lsplant_static.dir/art/runtime/jit/jit_code_cache.cxx.o
+[106/114] Building CXX object lsplant/CMakeFiles/lsplant_static.dir/art/runtime/jit/jit.cxx.o
+[107/114] Building CXX object lsplant/CMakeFiles/lsplant_static.dir/art/runtime/instrumentation.cxx.o
+[108/114] Building CXX object lsplant/CMakeFiles/lsplant_static.dir/art/mirror/class.cxx.o
+[109/114] Building CXX object lsplant/CMakeFiles/lsplant_static.dir/art/runtime/jni/jni_id_manager.cxx.o
+[110/114] Building CXX object lsplant/CMakeFiles/lsplant_static.dir/art/runtime/class_linker.cxx.o
+[111/114] Building CXX object lsplant/CMakeFiles/lsplant_static.dir/lsplant.cc.o
+/home/runner/work/fvlsplant/fvlsplant/build/s1/LSPlant/lsplant/src/main/jni/lsplant.cc:59:23: warning: string literal operator templates are a GNU extension [-Wgnu-string-literal-operator-template]
+   59 | inline consteval auto operator""_uarr() {
+      |                       ^
+1 warning generated.
+[112/114] Linking CXX static library lsplant/liblsplant_static.a
+[113/114] Linking CXX shared library liburldb.so
+== 6. 产物 ==
+-rwxr-xr-x 1 runner runner   1344 Dec 16 04:49 /home/runner/work/fvlsplant/fvlsplant/dist/libshadowhook_nothing.so
+-rwxr-xr-x 1 runner runner 550840 Dec 16 04:49 /home/runner/work/fvlsplant/fvlsplant/dist/liburldb.so
+c0736c29999c275cfcf05536be7b846e2f4b43b79febcc1eebf017297f6e80bd  /home/runner/work/fvlsplant/fvlsplant/dist/liburldb.so
+f4584bf238d69deda6b288e2269de6169a53f1546feeee75c22f652ba0aa9d21  /home/runner/work/fvlsplant/fvlsplant/dist/libshadowhook_nothing.so
+--- nothing 动态段 ---
+  0x000000000000000e (SONAME)  Library soname: [libshadowhook_nothing.so]
+  0x000000000000001e (FLAGS)   BIND_NOW 
+  0x000000006ffffffb (FLAGS_1) NOW 
+== 动态段 ==
+  0x0000000000000001 (NEEDED)       Shared library: [liblog.so]
+  0x0000000000000001 (NEEDED)       Shared library: [libz.so]
+  0x0000000000000001 (NEEDED)       Shared library: [libdl.so]
+  0x0000000000000001 (NEEDED)       Shared library: [libm.so]
+  0x0000000000000001 (NEEDED)       Shared library: [libc.so]
+  0x000000000000000e (SONAME)       Library soname: [liburldb.so]
+  0x000000000000001e (FLAGS)        BIND_NOW 
+  0x000000006ffffffb (FLAGS_1)      NOW 
+== 动态导出统计 ==
+000000000002c144 T JNI_OnLoad
+000000000002fd74 T Java_com_fooview_android_keywords_KeywordList_attachUrlId
+000000000002fd84 T Java_com_fooview_android_keywords_KeywordList_closeKeywordsDB
+000000000002fd94 T Java_com_fooview_android_keywords_KeywordList_createKeywordsDB
+000000000002fda4 T Java_com_fooview_android_keywords_KeywordList_deleteUrlById
+000000000002fdb4 T Java_com_fooview_android_keywords_KeywordList_getDbVersion
+000000000002fdc4 T Java_com_fooview_android_keywords_KeywordList_getDefaultUrl
+000000000002fdd4 T Java_com_fooview_android_keywords_KeywordList_getLibVersion
+000000000002fde4 T Java_com_fooview_android_keywords_KeywordList_getLikeNumber
+000000000002fdf4 T Java_com_fooview_android_keywords_KeywordList_getMostUsedTag
+000000000002fe04 T Java_com_fooview_android_keywords_KeywordList_getRandomUrl
+000000000002fe14 T Java_com_fooview_android_keywords_KeywordList_getTags
+000000000002fe24 T Java_com_fooview_android_keywords_KeywordList_getUrlAllTitles
+000000000002fe34 T Java_com_fooview_android_keywords_KeywordList_getUrlTitle
+000000000002fe44 T Java_com_fooview_android_keywords_KeywordList_getUrls
+000000000002fe54 T Java_com_fooview_android_keywords_KeywordList_likeUrl
+000000000002fe64 T Java_com_fooview_android_keywords_KeywordList_openKeywordsDB
+000000000002fe74 T Java_com_fooview_android_keywords_KeywordList_openTagDB
+000000000002fe84 T Java_com_fooview_android_keywords_KeywordList_setDefaultUrl
+000000000002fe94 T Java_com_fooview_android_keywords_KeywordList_setUrlTitle
+000000000002fea4 T Java_com_fooview_android_keywords_KeywordList_tagUrl
+000000000002feb4 T Java_com_fooview_android_keywords_KeywordList_unsetDefaultUrl
+000000000002fec4 T Java_com_fooview_android_keywords_KeywordList_updateFrequnce
+000000000002fed4 T Java_com_fooview_android_keywords_KeywordList_updateKeywordsDB
+000000000002fee4 T Java_com_fooview_android_keywords_KeywordList_updateUrl
+000000000002fef4 T Java_com_fooview_android_keywords_KeywordList_urlHasBeenLiked
+Java_* 导出: 25 (期望 25) | JNI_OnLoad: 1 (期望 1)
+== 跳板反汇编抽查 ==
+000000000002fd74 <Java_com_fooview_android_keywords_KeywordList_attachUrlId>:
+   2fd74:      	nop
+   2fd78:      	adr	x16, 0x8ddc0
+   2fd7c:      	ldr	x16, [x16]
+   2fd80:      	br	x16
+--
+000000000002fdd4 <Java_com_fooview_android_keywords_KeywordList_getLibVersion>:
+   2fdd4:      	nop
+   2fdd8:      	adr	x16, 0x8ddc0
+   2fddc:      	ldr	x16, [x16, #0x30]
+   2fde0:      	br	x16
+== 文件类型 ==
+/home/runner/work/fvlsplant/fvlsplant/dist/liburldb.so: ELF 64-bit LSB shared object, ARM aarch64, version 1 (SYSV), dynamically linked, for Android 26, built by NDK r30 (16248370), BuildID[sha1]=3fb7c754b4a9f5caa30e14b61d20a99a109c8c70, stripped
+BUILD OK
