@@ -484,7 +484,7 @@ public class Hooker {
             return result;
         }
 
-        /** 同类错误 5 秒内只完整打印一次；持续重复时每 5 秒补一行摘要（省略堆栈）。JS_LOCK 内调用。 */
+        /** 同类错误只完整打印一次；之后每 5 秒补一行摘要（省略堆栈），5 秒内只计数。JS_LOCK 内调用。 */
         private boolean throttleError(String key) {
             long now = System.currentTimeMillis();
             if (key.equals(errKey)) {
@@ -492,7 +492,8 @@ public class Hooker {
                     errSkipped++;
                     return false;
                 }
-                nlog("（同错误 5 秒内又发生 " + errSkipped + " 次，省略详情） " + key);
+                errSkipped++;
+                nlog("（同错误已省略详情 " + errSkipped + " 次） " + key);
                 errAt = now;
                 errSkipped = 0;
                 return false;
@@ -751,6 +752,113 @@ public class Hooker {
         return out;
     }
 
+    /**
+     * 重载匹配打分（返回 0 表示不可转换，转换结果写入 out[idx]）：
+     * 直接类型精确匹配 > 可赋值 > 需 jsToJava 转换；数字按“整数值优先 int/long、带小数优先 double”；
+     * 窄化转换降低优先级；null 优先非 Object 类型。
+     */
+    private static int matchArg(Object v, Class<?> ptype, Object[] out, int idx) {
+        Object raw = unwrap(v);
+        if (raw == null) {
+            if (ptype.isPrimitive()) return 0;
+            out[idx] = null;
+            if (ptype == Object.class) return 40;
+            return ptype.isInterface() ? 45 : 50;
+        }
+        if (ptype.isPrimitive()) {
+            if (raw instanceof Number) {
+                int s = numericScore((Number) raw, ptype);
+                if (s > 0) {
+                    try {
+                        out[idx] = Context.jsToJava(raw, box(ptype));
+                        return s;
+                    } catch (Throwable ignored) {
+                    }
+                }
+            } else if ((ptype == Boolean.TYPE && raw instanceof Boolean)
+                    || (ptype == Character.TYPE && raw instanceof Character)) {
+                out[idx] = raw;
+                return 105;  // 与包装类型精确匹配同分，靠参数签名 tie-break 让 boolean 优先于 Boolean
+            }
+            try {
+                out[idx] = Context.jsToJava(raw, box(ptype));
+                return 20;
+            } catch (Throwable ignored) {
+                return 0;
+            }
+        }
+        if (ptype.isInstance(raw)) {
+            out[idx] = raw;
+            if (raw.getClass() == ptype) return 105;
+            return ptype == Object.class ? 60 : 85;
+        }
+        try {
+            out[idx] = Context.jsToJava(raw, ptype);
+            return 30;
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    /** 数字自然类型等级：byte < short/char < int(含整数值 JS number) < long < float < double。 */
+    private static int numericRank(Number n) {
+        if (n instanceof Double || n instanceof Float) {
+            double d = n.doubleValue();
+            boolean integral = !Double.isNaN(d) && !Double.isInfinite(d) && d == Math.rint(d)
+                    && !(d == 0.0 && 1.0 / d < 0);
+            if (integral && d >= Integer.MIN_VALUE && d <= Integer.MAX_VALUE) return 2;
+            if (integral && d >= -0x1p63 && d < 0x1p63) return 3;
+            return n instanceof Float ? 4 : 5;
+        }
+        if (n instanceof Long) return 3;
+        if (n instanceof Integer) return 2;
+        if (n instanceof Short || n instanceof Byte) return 1;
+        return 5;
+    }
+
+    private static int numericScore(Number n, Class<?> ptype) {
+        int tr;
+        if (ptype == Byte.TYPE) tr = 0;
+        else if (ptype == Short.TYPE || ptype == Character.TYPE) tr = 1;
+        else if (ptype == Integer.TYPE) tr = 2;
+        else if (ptype == Long.TYPE) tr = 3;
+        else if (ptype == Float.TYPE) tr = 4;
+        else if (ptype == Double.TYPE) tr = 5;
+        else return 0;
+        int nr = numericRank(n);
+        int s = 100 - Math.abs(nr - tr) * 8;
+        if (tr < nr) s -= 35;
+        return Math.max(s, 5);
+    }
+
+    private static int matchArgs(Object[] in, Class<?>[] ptypes, Object[] out) {
+        int total = 0;
+        for (int i = 0; i < ptypes.length; i++) {
+            int s = matchArg(in[i], ptypes[i], out, i);
+            if (s <= 0) return -1;
+            total += s;
+        }
+        return total;
+    }
+
+    private static String paramSig(Class<?>[] ptypes) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < ptypes.length; i++) {
+            if (i > 0) sb.append(',');
+            sb.append(ptypes[i].getName());
+        }
+        return sb.toString();
+    }
+
+    private static String argTypes(Object[] in) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < in.length; i++) {
+            if (i > 0) sb.append(',');
+            sb.append(describeValue(in[i]));
+        }
+        return sb.toString();
+    }
+
     private static String joinArgs(Object[] args) {
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < args.length; i++) {
@@ -811,7 +919,7 @@ public class Hooker {
         public Object backupWith(Object... jsArgs) throws Throwable {
             Method b = site.backup;
             if (b == null) throw new IllegalStateException("backup 未就绪");
-            Object[] in = jsArgs == null ? new Object[0] : jsArgs;
+            Object[] in = jsArgs == null ? new Object[] {null} : jsArgs;
             Class<?>[] ptypes = b.getParameterTypes();
             if (in.length != ptypes.length) {
                 throw new IllegalArgumentException("backupWith 参数个数不符: 期望 " + ptypes.length
@@ -831,35 +939,47 @@ public class Hooker {
             }
         }
 
-        /** 反射构造对象（按参数个数 + 类型可转换匹配构造器）；全部失败记日志并返回 null。 */
+        /** 反射构造对象（按参数精确匹配打分选最优构造器）；失败记日志并返回 null。 */
         public Object construct(String className, Object... jsArgs) throws Throwable {
-            Object[] in = jsArgs == null ? new Object[0] : jsArgs;
+            Object[] in = jsArgs == null ? new Object[] {null} : jsArgs;
             Class<?> cls = findClass(className);
-            Throwable last = null;
+            Constructor<?> best = null;
+            Object[] bestArgs = null;
+            int bestScore = -1;
+            String bestSig = null;
+            boolean bestSyn = true;
             for (Constructor<?> c : cls.getDeclaredConstructors()) {
                 Class<?>[] ptypes = c.getParameterTypes();
                 if (ptypes.length != in.length) continue;
-                Object[] conv;
-                try {
-                    conv = convertArgs(in, ptypes);
-                } catch (Throwable t) {
-                    last = t;
-                    continue;
-                }
-                try {
-                    c.setAccessible(true);
-                    return c.newInstance(conv);
-                } catch (IllegalArgumentException e) {
-                    last = e;
-                } catch (InvocationTargetException e) {
-                    last = e.getCause() != null ? e.getCause() : e;
-                    nlog("construct " + cls.getName() + "(" + joinArgs(conv) + ") 构造抛异常: " + last);
-                } catch (Throwable t) {
-                    last = t;
+                Object[] conv = new Object[in.length];
+                int score = matchArgs(in, ptypes, conv);
+                if (score < 0) continue;
+                boolean syn = c.isSynthetic();
+                String sig = paramSig(ptypes);
+                if (best == null || score > bestScore
+                        || (score == bestScore && ((bestSyn && !syn)
+                        || (bestSyn == syn && sig.compareTo(bestSig) < 0)))) {
+                    best = c;
+                    bestArgs = conv;
+                    bestScore = score;
+                    bestSig = sig;
+                    bestSyn = syn;
                 }
             }
-            nlog("construct " + cls.getName() + "(" + joinArgs(in) + ") 失败：无可用构造"
-                    + (last != null ? " (" + last + ")" : ""));
+            if (best == null) {
+                nlog("construct " + cls.getName() + "(" + joinArgs(in) + ") 失败：无可用构造"
+                        + (in.length > 0 ? "（参数类型: " + argTypes(in) + "）" : ""));
+                return null;
+            }
+            try {
+                best.setAccessible(true);
+                return best.newInstance(bestArgs);
+            } catch (InvocationTargetException e) {
+                Throwable cause = e.getCause() != null ? e.getCause() : e;
+                nlog("construct " + cls.getName() + "(" + joinArgs(bestArgs) + ") 构造抛异常: " + cause);
+            } catch (Throwable t) {
+                nlog("construct " + cls.getName() + "(" + joinArgs(in) + ") 失败: " + t);
+            }
             return null;
         }
 
@@ -879,11 +999,13 @@ public class Hooker {
         private Object invokeMethod(Object target, Class<?> cls, String name, Object[] jsArgs,
                                     boolean isStatic) throws Throwable {
             if (name == null || name.isEmpty()) throw new IllegalArgumentException("方法名为空");
-            Object[] in = jsArgs == null ? new Object[0] : jsArgs;
+            Object[] in = jsArgs == null ? new Object[] {null} : jsArgs;
             Method found = null;
             Object[] convFound = null;
-            Throwable last = null;
-            for (Class<?> c = cls; c != null && found == null; c = c.getSuperclass()) {
+            int bestScore = -1;
+            String bestSig = null;
+            boolean bestSyn = true;
+            for (Class<?> c = cls; c != null; c = c.getSuperclass()) {
                 Method[] ms = c.getDeclaredMethods();
                 for (int i = 0; i < ms.length; i++) {
                     Method m = ms[i];
@@ -891,21 +1013,25 @@ public class Hooker {
                     if (Modifier.isStatic(m.getModifiers()) != isStatic) continue;
                     Class<?>[] ptypes = m.getParameterTypes();
                     if (ptypes.length != in.length) continue;
-                    Object[] conv;
-                    try {
-                        conv = convertArgs(in, ptypes);
-                    } catch (Throwable t) {
-                        last = t;
-                        continue;
+                    Object[] conv = new Object[in.length];
+                    int score = matchArgs(in, ptypes, conv);
+                    if (score < 0) continue;
+                    boolean syn = m.isBridge() || m.isSynthetic();
+                    String sig = paramSig(ptypes);
+                    if (found == null || score > bestScore
+                            || (score == bestScore && ((bestSyn && !syn)
+                            || (bestSyn == syn && sig.compareTo(bestSig) < 0)))) {
+                        found = m;
+                        convFound = conv;
+                        bestScore = score;
+                        bestSig = sig;
+                        bestSyn = syn;
                     }
-                    found = m;
-                    convFound = conv;
-                    break;
                 }
             }
             if (found == null) {
                 throw new NoSuchMethodException(cls.getName() + "." + name + " 无匹配重载(参数个数="
-                        + in.length + ")" + (last != null ? " last=" + last : ""));
+                        + in.length + (in.length > 0 ? "，参数类型=" + argTypes(in) : "") + ")");
             }
             found.setAccessible(true);
             try {

@@ -719,7 +719,8 @@ void *InitThread(void *arg) {
 
     bool ok = lsplant::Init(env, info);
     bool hooked = ok && InstallFixHook(env);
-    art->LogMisses();
+    // 正常启动的缺失均是可回退的可选符号，不输出；只有初始化失败、hook 未装上或 inline hook 失败时才列出，便于排查。
+    if (!ok || !hooked || g_hook_fail.load() > 0) art->LogMisses();
     fv_log("S1: 完成 -> %s | 符号 exact %u/%u prefix %u/%u debugdata %u 缺失 %zu"
            " | shadowhook 失败=%d | 耗时 %lldms",
            !ok ? "lsplant 失败" : (hooked ? "hook 已安装" : "lsplant 成功但 hook 未装上"),
